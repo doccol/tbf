@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tbf-cosim"
+version = "1.2.0"
+description = "tbf CLI, flow runner, and Python co-simulation for the tbf VHDL harness"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+
+[project.optional-dependencies]
+numpy = ["numpy"]
+test = ["pytest>=7", "PyYAML>=6"]
+dev = ["pytest>=7", "PyYAML>=6", "numpy"]
+
+[project.scripts]
+tbf = "tbf.cli:main"
+tbf-flow = "tbf_flow.cli:main"
+tbf-mcp = "tbf.mcp_server:main"
+
+[project.entry-points.pytest11]
+tbf_cosim = "tbf_cosim.pytest_plugin"
+
+[tool.setuptools]
+py-modules = ["tbf_vec"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["tbf*", "tbf_cosim*", "tbf_flow*"]

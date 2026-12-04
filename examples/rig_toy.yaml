@@ -1,0 +1,32 @@
+rig: tb_rig_toy
+dut:
+  entity: rig_toy
+  files:
+    - "{tbf}/examples/dut/rig_toy.vhd"
+  generics:
+    g_DELAY: 3
+    g_INVERT: false
+clocks:
+  clk:
+    period_ns: 20
+resets:
+  rst:
+    clk: clk
+    cycles: 4
+    active: "1"
+signals:
+  quiet: {type: std_logic, init: "0"}
+map:
+  clk: clk
+  rst: rst
+  din: din
+  dout: dout
+  strobe: strobe
+endpoints:
+  - {name: pins, type: pin_drv, signal: din, width: 4, init: '"0000"'}
+  - {name: doutm, type: pin_mon, signal: dout, width: 4}
+monitors:
+  - {name: swidth, kind: pulse_width, sig: strobe, min_ns: 30, max_ns: 50}
+  - {name: never, kind: forbid, clk: clk, cond: quiet}
+taps:
+  - {name: stb, signal: strobe}

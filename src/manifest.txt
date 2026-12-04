@@ -1,0 +1,50 @@
+# tbf VHDL analysis order, paths relative to lib/tbf/.
+# Single source for sims.py, run.sh, run_all.sh, and questa/Run-TbfQuesta.bat.
+# @HAL_BODY@ is replaced with src/tbf_hal_portable_body.vhd or src/tbf_hal_nvc_body.vhd.
+# Keep these packages modular; do not merge them.
+src/tbf_ctrl_pkg.vhd
+src/tbf_pkg.vhd
+src/tbf_seq_pkg.vhd
+src/tbf_seq_enum_pkg.vhd
+src/tbf_hal_pkg.vhd
+src/tbf_hal_mem_pkg.vhd
+@HAL_BODY@
+src/tbf_blob_pkg.vhd
+src/tbf_queue_pkg.vhd
+src/tbf_wb_pkg.vhd
+src/tbf_vecmath_pkg.vhd
+src/tbf_binio_pkg.vhd
+src/tbf_py_state_pkg.vhd
+src/tbf_py_pkg.vhd
+src/tbf_rand_pkg.vhd
+src/tbf_task_pkg.vhd
+src/tbf_wbq_pkg.vhd
+src/tbf_axil_pkg.vhd
+src/tbf_axilq_pkg.vhd
+src/tbf_apb_pkg.vhd
+src/tbf_avmm_pkg.vhd
+src/tbf_sb_pkg.vhd
+src/tbf_axis_pkg.vhd
+src/tbf_evt_pkg.vhd
+src/tbf_sig_pkg.vhd
+src/tbf_mon_pkg.vhd
+src/tbf_ep_pkg.vhd
+src/tbf_reset_pkg.vhd
+src/tbf_uart_pkg.vhd
+src/tbf_spi_pkg.vhd
+src/tbf_i2c_pkg.vhd
+src/tbf_ep_uart_pkg.vhd
+src/tbf_ep_wb_pkg.vhd
+src/tbf_ep_axil_pkg.vhd
+src/tbf_ep_apb_pkg.vhd
+src/tbf_ep_axis_pkg.vhd
+src/tbf_rig_pkg.vhd
+src/tbf_ep_pin_pkg.vhd
+src/tbf_ep_rmii_pkg.vhd
+src/tbf_mem_pkg.vhd
+src/tbf_axil_slave_pkg.vhd
+src/tbf_axi4_slave_pkg.vhd
+src/tbf_csv_pkg.vhd
+src/tbf_gen_queue_pkg.vhd
+src/tbf_json_pkg.vhd
+src/tbf_dsp_pkg.vhd

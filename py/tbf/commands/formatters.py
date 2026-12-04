@@ -1,0 +1,189 @@
+"""Verdict, LLM digest, and short-reason formatters extracted from `tbf.cli`."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from ..cone import cone_section, xguard_section
+
+
+def _clip(value: object, limit: int = 160) -> str:
+    text = "" if value is None else str(value)
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    return text[:limit]
+
+
+def _int_field(totals: object, key: str) -> int:
+    if not isinstance(totals, dict):
+        return 0
+    try:
+        return int(totals.get(key) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _failure_line(item: dict) -> str:
+    test = _clip(item.get("test") or "")
+    task = _clip(item.get("task") or "")
+    head = f"{test}/{task}" if task else test
+    t_ns = item.get("t_ns")
+    line = f"- {head} @{t_ns}ns"
+    what = _clip(item.get("what") or "")
+    if what:
+        line += f" {what}"
+    tail: list[str] = []
+    expected = _clip(item.get("expected") or "")
+    actual = _clip(item.get("actual") or "")
+    if expected:
+        tail.append(f"expected {expected}")
+    if actual:
+        tail.append(f"got {actual}")
+    if tail:
+        line += ": " + ", ".join(tail)
+    msg = _clip(item.get("msg") or "")
+    if msg:
+        line += f" {msg}"
+    return _clip(line, 400)
+
+
+def _diag_lines(data: dict) -> list[str]:
+    """Cone chain (first 3 events), one x_guard line, counterfactual, and probe triage."""
+    from ..whatif import counterfactual_section
+
+    lines = [*cone_section(data, 3), *xguard_section(data), *counterfactual_section(data)]
+    probe_info = data.get("probe")
+    if isinstance(probe_info, dict):
+        from ..probe_bridge import format_probe_lines
+
+        for item in format_probe_lines(probe_info, max_lines=2):
+            lines.append(f"probe: {item}")
+    return lines
+
+
+def format_llm(data: dict, tb: str) -> str:
+    """One PASS line, or a FAIL block of 8 to 15 lines.
+
+    A cone, a tripped x_guard, or a counterfactual block adds a short section
+    and skips the padding lines. With any of those present the block may use
+    18 lines. A PASS with none of them stays one line. An empty counterfactual
+    section adds no lines.
+    """
+    totals = data.get("totals")
+    sim = data.get("sim") or ""
+    wall = data.get("wall_ms")
+    try:
+        wall_ms = int(wall if wall is not None else 0)
+    except (TypeError, ValueError):
+        wall_ms = 0
+    failures = data.get("failures") if isinstance(data.get("failures"), list) else []
+    failed = (
+        totals is None
+        or bool(data.get("error"))
+        or _int_field(totals, "failures") > 0
+        or bool(failures)
+    )
+    diag = _diag_lines(data)
+    if not failed:
+        head = (
+            f"PASS {tb} sim={sim} tests={_int_field(totals, 'tests')} "
+            f"checks={_int_field(totals, 'checks')} wall_ms={wall_ms}"
+        )
+        if not diag:
+            return head + "\n"
+        return "\n".join([head, *diag]) + "\n"
+    lines = [
+        (
+            f"FAIL {tb} sim={sim} failures={_int_field(totals, 'failures') or len(failures)} "
+            f"checks={_int_field(totals, 'checks')}"
+        )
+    ]
+    shown = [_failure_line(item) for item in failures[:3] if isinstance(item, dict)]
+    if not shown:
+        cd = data.get("compile_diagnostics")
+        if isinstance(cd, dict) and isinstance(cd.get("diagnostics"), list):
+            cd_diags = [d for d in cd["diagnostics"] if isinstance(d, dict) and not d.get("is_cascade")] or [
+                d for d in cd["diagnostics"] if isinstance(d, dict)
+            ]
+            for d in cd_diags[:3]:
+                fpath = d.get("file")
+                lineno = d.get("line")
+                col = d.get("col")
+                loc = f"{fpath}:{lineno}:{col}" if (fpath and lineno and col) else (f"{fpath}:{lineno}" if (fpath and lineno) else (d.get("stage") or "compile"))
+                entry = f"- {loc}: {d.get('message') or ''}"
+                hints = d.get("hints") or []
+                if hints:
+                    entry += f" [hint: {hints[0]}]"
+                shown.append(_clip(entry, 240))
+    lines.extend(shown or ["- (none)"])
+    lines.append("recent:")
+    events = data.get("recent_events") if isinstance(data.get("recent_events"), list) else []
+    recent: list[str] = []
+    for item in events[-5:]:
+        if not isinstance(item, dict):
+            continue
+        recent.append(
+            f"  {item.get('t_ns')}ns {_clip(item.get('test') or '')} {_clip(item.get('msg') or '')}"
+        )
+    lines.extend(recent or ["  (none)"])
+    lines.extend(diag)
+    lines.append(f"repro: {_clip(data.get('repro_cmd') or '')}")
+    artifacts = data.get("artifacts") if isinstance(data.get("artifacts"), dict) else {}
+    wave = artifacts.get("wave_file")
+    if wave:
+        lines.append(f"wave: {wave}")
+    compile_log = artifacts.get("compile_log")
+    if compile_log:
+        lines.append(f"compile_log: {compile_log}")
+    summary = artifacts.get("workdir")
+    summary_path = str(Path(summary) / "tbf_summary.json") if summary else "tbf_summary.json"
+    lines.append(f"summary: {summary_path}")
+    cap = 18 if diag else 15
+    if not diag:
+        padding: list[str] = []
+        if "seed" in data:
+            padding.append(f"seed: {data.get('seed')}")
+        if "first_fail_ns" in data:
+            padding.append(f"first_fail_ns: {data.get('first_fail_ns')}")
+        if data.get("error"):
+            padding.append(f"error: {_clip(data.get('error'))}")
+        padding.append("runner: tbf-cli")
+        for extra in padding:
+            if len(lines) >= 8:
+                break
+            lines.append(extra)
+    return "\n".join(lines[:cap]) + "\n"
+
+
+def _verdict(tb: str, sim: str, wall_ms: int, cache: str, status: str) -> None:
+    print(f"tbf: {status} {tb} sim={sim} wall_ms={wall_ms} cache={cache}")
+
+
+def _short_reason(rc: int, output: str) -> str:
+    """One-line reason from simulator output.
+
+    Uses the unified NVC/GHDL/Questa/Forkline compile parser when compiler
+    diagnostics exist (ignoring lone caret lines and collapsing cascades).
+    """
+    from ..compile_diag import parse_compile_output
+
+    report = parse_compile_output(output, enrich=False)
+    if report.diagnostics:
+        return _clip(report.summary_line())
+
+    lines: list[str] = []
+    errors: list[str] = []
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line or line in {"^", "~~", "~"}:
+            continue
+        lines.append(line)
+        lower = line.lower()
+        if ":error:" in lower or lower.startswith("error:"):
+            errors.append(line)
+    if errors:
+        return _clip(errors[0])
+    if lines:
+        return _clip(lines[-1])
+    return f"simulator exit {rc}, no tbf_summary.json"

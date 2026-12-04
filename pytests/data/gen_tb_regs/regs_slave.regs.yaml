@@ -1,0 +1,28 @@
+# Power-on values for pytests/data/gen_tb_regs/regs_slave.vhd.
+name: regs_slave
+width: 32
+bus: wishbone
+registers:
+  - name: CTRL
+    addr: 0x00
+    access: rw
+    reset: 0x11
+  - name: STATUS
+    addr: 0x04
+    access: rw
+    reset: 0xA5
+  - name: DATA
+    addr: 0x08
+    access: ro
+    reset: 0x100
+  - name: SCRATCH
+    addr: 0x0C
+    access: wo
+    reset: 0x5
+  - name: FLAGS
+    addr: 0x10
+    access: rw
+    reset: 0x80000000
+  - name: COUNT
+    addr: 0x14
+    access: ro

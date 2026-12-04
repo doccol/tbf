@@ -1,0 +1,112 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tbf-vhdl"
+version = "1.2.0"
+description = "Zero-config VHDL-2008 verification framework with Python CLI and co-simulation"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+
+[project.optional-dependencies]
+numpy = ["numpy"]
+# pip install -e .[test]  -> what the pytest gate needs (numpy is only for the FIR example).
+test = ["pytest>=7", "PyYAML>=6"]
+dev = ["pytest>=7", "PyYAML>=6", "numpy"]
+
+[project.scripts]
+tbf = "tbf.cli:main"
+tbf-flow = "tbf_flow.cli:main"
+tbf-mcp = "tbf.mcp_server:main"
+
+[project.entry-points.pytest11]
+tbf_cosim = "tbf_cosim.pytest_plugin"
+
+[tool.setuptools]
+package-dir = {"" = "py"}
+py-modules = ["tbf_vec"]
+
+[tool.setuptools.packages.find]
+where = ["py"]
+include = ["tbf*", "tbf_cosim*", "tbf_flow*"]
+
+[tool.setuptools.data-files]
+"share/tbf/src" = [
+  "src/manifest.txt",
+  "src/read_manifest.sh",
+  "src/tbf_apb_pkg.vhd",
+  "src/tbf_avmm_pkg.vhd",
+  "src/tbf_axi4_slave_pkg.vhd",
+  "src/tbf_axil_pkg.vhd",
+  "src/tbf_axilq_pkg.vhd",
+  "src/tbf_axil_slave_pkg.vhd",
+  "src/tbf_axis_pkg.vhd",
+  "src/tbf_binio_pkg.vhd",
+  "src/tbf_blob_pkg.vhd",
+  "src/tbf_csv_pkg.vhd",
+  "src/tbf_ctrl_pkg.vhd",
+  "src/tbf_dsp_pkg.vhd",
+  "src/tbf_ep_apb_pkg.vhd",
+  "src/tbf_ep_axil_pkg.vhd",
+  "src/tbf_ep_axis_pkg.vhd",
+  "src/tbf_ep_pin_pkg.vhd",
+  "src/tbf_ep_pkg.vhd",
+  "src/tbf_ep_rmii_pkg.vhd",
+  "src/tbf_ep_uart_pkg.vhd",
+  "src/tbf_ep_wb_pkg.vhd",
+  "src/tbf_evt_pkg.vhd",
+  "src/tbf_gen_queue_pkg.vhd",
+  "src/tbf_hal_mem_pkg.vhd",
+  "src/tbf_hal_nvc_body.vhd",
+  "src/tbf_hal_pkg.vhd",
+  "src/tbf_hal_portable_body.vhd",
+  "src/tbf_i2c_pkg.vhd",
+  "src/tbf_json_pkg.vhd",
+  "src/tbf_mem_pkg.vhd",
+  "src/tbf_mon_pkg.vhd",
+  "src/tbf_pkg.vhd",
+  "src/tbf_py_pkg.vhd",
+  "src/tbf_py_state_pkg.vhd",
+  "src/tbf_queue_pkg.vhd",
+  "src/tbf_rand_pkg.vhd",
+  "src/tbf_reset_pkg.vhd",
+  "src/tbf_rig_pkg.vhd",
+  "src/tbf_sb_pkg.vhd",
+  "src/tbf_seq_enum_pkg.vhd",
+  "src/tbf_seq_pkg.vhd",
+  "src/tbf_sig_pkg.vhd",
+  "src/tbf_spi_pkg.vhd",
+  "src/tbf_task_pkg.vhd",
+  "src/tbf_uart_pkg.vhd",
+  "src/tbf_vecmath_pkg.vhd",
+  "src/tbf_wb_pkg.vhd",
+  "src/tbf_wbq_pkg.vhd",
+]
+"share/tbf/adapters/vunit_compat" = [
+  "adapters/vunit_compat/axi_stream_pkg.vhd",
+  "adapters/vunit_compat/bus_master_pkg.vhd",
+  "adapters/vunit_compat/check_pkg.vhd",
+  "adapters/vunit_compat/com_pkg.vhd",
+  "adapters/vunit_compat/data_types_context.vhd",
+  "adapters/vunit_compat/integer_array_pkg.vhd",
+  "adapters/vunit_compat/logging_pkg.vhd",
+  "adapters/vunit_compat/memory_pkg.vhd",
+  "adapters/vunit_compat/queue_pkg.vhd",
+  "adapters/vunit_compat/vc_context.vhd",
+  "adapters/vunit_compat/vc_entities.vhd",
+  "adapters/vunit_compat/vunit_context.vhd",
+]
+"share/tbf/data" = [
+  "data/dft_mag_q.bin",
+  "data/fir_golden.bin",
+  "data/golden_randsig.txt",
+  "data/golden_tasksig.txt",
+  "data/lfsr_golden.bin",
+  "data/sine_q.bin",
+  "data/tbv2_f64.bin",
+  "data/tbv2_i16.bin",
+  "data/tbv2_i32_frames.bin",
+  "data/tbv2_i8.bin",
+]

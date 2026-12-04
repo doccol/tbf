@@ -1,0 +1,212 @@
+# 30 short flows. Each disarms guard (RIG_RESET re-arms it) then one work.
+flow f01
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f02
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f03
+disarm guard
+step a
+cmd dev work 2
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f04
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f05
+disarm guard
+step a
+cmd dev work 1
+run 20
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f06
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f07
+disarm guard
+step a
+cmd dev work 3
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f08
+disarm guard
+step a
+cmd dev work 1
+wait all 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f09
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f10
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f11
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f12
+disarm guard
+step a
+cmd dev work 2
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f13
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f14
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f15
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f16
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f17
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f18
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f19
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f20
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f21
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f22
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f23
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f24
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f25
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f26
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f27
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f28
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f29
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+flow f30
+disarm guard
+step last
+cmd dev work 2
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow

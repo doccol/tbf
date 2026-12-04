@@ -1,0 +1,14 @@
+flow plant
+disarm guard
+step plant
+cmd dev work 7
+wait dev 2000
+expect_seq "dev.done" 2000
+endflow
+flow after
+disarm guard
+step after
+cmd dev work 2
+wait dev 200
+expect_seq "dev.done" 200
+endflow

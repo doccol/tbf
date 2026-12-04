@@ -1,0 +1,12 @@
+TASKSIG queue cyc=1 run=3 que=2 peak=3 spawned=5 n1=task1 n2=alpha n3=beta n4=task4 n5=gamma s1=running s4=queued s5=queued
+TASKSIG join3 cyc=4 result=2 st=done alive=0 run=2 que=1
+TASKSIG joined cyc=11 r1=4 r2=3 r3=2 r4=1 r5=6 run=0 que=0 peak=3
+TASKSIG killq cyc=13 st=cancelled alive=0 run=3 que=0 result=0
+TASKSIG killq_done cyc=28 ra=15 rq=0 stq=cancelled run=0
+TASKSIG killrun cyc=35 result=4 st=killed alive=0 name=mon
+TASKSIG killall cyc=37 r1=1 r2=1 r3=1 st=killed run=0 que=0
+TASKSIG after cyc=40 run=1 que=0 st=running
+TASKSIG after_done cyc=41 result=1 st=done alive=0
+TASKSIG context cyc=48 here=1 long=5 main_empty=1 name=here
+TASKSIG grow cyc=66 sum=17 last=1 spawned=37 peak=3 run=0 que=0 name=sum
+TASKSIG failpath cyc=68 result=0 name=checker spawned=38

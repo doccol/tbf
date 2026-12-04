@@ -1,0 +1,25 @@
+# drive din(0) as a short pulse, expect dout and the strobe tap
+flow drive
+run 200
+step drive
+cmd pins pulse 1 30
+cmd doutm expect 1 15 2000
+wait all 5000
+expect_seq "stb.rise, pins.set, doutm.b0_rise" 5000
+endflow
+flow again
+run 200
+step again
+cmd pins pulse 1 30
+cmd doutm expect 1 15 2000
+wait all 5000
+expect_seq "stb.rise, pins.set, doutm.b0_rise" 5000
+endflow
+# hold din(0) so strobe stretches past the pulse_width window
+flow stretch
+run 200
+step hold
+cmd pins set 1
+wait all 5000
+run 200
+endflow

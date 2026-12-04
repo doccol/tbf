@@ -1,0 +1,12 @@
+# Streamable rig commands: capture, if, py_hook, quit.
+flow s1
+disarm guard
+step a
+cmd dev work 1
+wait dev 500
+expect_seq "rig.step, dev.done" 500
+endflow
+capture cap.txt
+if pass py_hook ok
+if fail py_hook bad
+quit

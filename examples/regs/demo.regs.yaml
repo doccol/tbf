@@ -1,0 +1,22 @@
+# Wishbone-style register map for tbf meta (demo_regs, 32-bit data).
+name: demo_regs
+width: 32
+bus: wishbone
+registers:
+  - name: CTRL
+    addr: 0x00
+    access: rw
+    fields:
+      - name: EN
+        bit: 0
+      - name: IE
+        bit: 1
+  - name: STATUS
+    addr: 0x04
+    access: ro
+    fields:
+      - name: READY
+        bit: 0
+  - name: DATA
+    addr: 0x08
+    access: rw

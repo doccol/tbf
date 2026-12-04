@@ -1,0 +1,73 @@
+"""Per-verb CLI command modules extracted from `tbf.cli`."""
+
+from .configs_cmd import (
+    _alias,
+    _cmd_configs_run,
+    _cmd_configs_show,
+    _cmd_configs_sweep,
+    _cmd_cosim_serve,
+    _cmd_daemon,
+    _cmd_flow,
+    _need_tb,
+    _require_tb,
+)
+from .env import _cmd_cache, _cmd_env_doctor, _cmd_env_sources, _cmd_sims, _sim_rows
+from .formatters import (
+    _clip,
+    _diag_lines,
+    _failure_line,
+    _int_field,
+    _short_reason,
+    _verdict,
+    format_llm,
+)
+from .gate import cmd_gate
+from .init import cmd_init
+from .junit_out import (
+    _deliver_junit,
+    _emit_junit,
+    _emit_junit_dirs,
+    _junit_exit,
+    _junit_wanted,
+    _load_junit_summary,
+)
+from .probe import cmd_probe
+from .watch import run_watch_loop
+from .wave import (
+    _GUI_MARGIN_NS,
+    _WAVE_REQUEST,
+    ViewerCommand,
+    _arm_wave_request,
+    _default_wave_name,
+    _focus_window,
+    _gui_headless,
+    _inject_wave_flags,
+    _maybe_open_gui,
+    _pick_viewer,
+    _prepare_wave_dir,
+    _questa_tcl_path,
+    _safe_signal,
+    _wave_arg,
+    _wave_artifact,
+    build_viewer_command,
+    cone_signals,
+    gui_focus,
+    open_wave_gui,
+    wave_path_for,
+)
+from .xsim import cmd_xsim
+
+__all__ = [
+    "ViewerCommand",
+    "build_viewer_command",
+    "cmd_gate",
+    "cmd_init",
+    "cmd_probe",
+    "cmd_xsim",
+    "cone_signals",
+    "format_llm",
+    "gui_focus",
+    "open_wave_gui",
+    "run_watch_loop",
+    "wave_path_for",
+]

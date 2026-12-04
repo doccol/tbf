@@ -1,0 +1,54 @@
+# failed_assert=a_ovf_set fail_step=6 source=planted_bmc/engine_0/trace.yw
+flow cex
+step c0
+cmd rd_en set 0
+cmd rst set 1
+cmd track set 0
+cmd wr_data set 00000000
+cmd wr_en set 0
+run 10
+step c1
+cmd rd_en set 0
+cmd rst set 0
+cmd track set 1
+cmd wr_data set 00000000
+cmd wr_en set 1
+run 10
+step c2
+cmd rd_en set 0
+cmd rst set 0
+cmd track set 1
+cmd wr_data set 00000000
+cmd wr_en set 1
+run 10
+step c3
+cmd rd_en set 0
+cmd rst set 0
+cmd track set 0
+cmd wr_data set 00000000
+cmd wr_en set 1
+run 10
+step c4
+cmd rd_en set 0
+cmd rst set 0
+cmd track set 0
+cmd wr_data set 00000000
+cmd wr_en set 1
+run 10
+step c5
+cmd rd_en set 0
+cmd rst set 0
+cmd track set 0
+cmd wr_data set 00000000
+cmd wr_en set 1
+run 10
+step c6
+cmd rd_en set 0
+cmd rst set 0
+cmd track set 0
+cmd wr_data set 00000000
+cmd wr_en set 0
+run 10
+cmd ovf expect 1 1 20
+wait all 40
+endflow

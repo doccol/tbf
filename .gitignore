@@ -1,0 +1,19 @@
+__pycache__/
+_keep/
+*.pyc
+# Simulator outputs (run.sh writes under build/tbf/; these appear if a sim runs in lib/tbf)
+/tbf/
+/work/
+*-obj08.cf
+sim.stdout
+sim.stderr
+tbf_py.cfg
+tbf_py.req
+tbf_py.rsp
+tbf_run.cfg
+tbf_summary.json
+*.fst
+*.egg-info/
+/build/
+/dist/
+venv/
