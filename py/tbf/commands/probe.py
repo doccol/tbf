@@ -1,4 +1,4 @@
-"""`tbf verify probe` command handler: doccol/probe delegation with portable fallback."""
+"""`tbf verify probe` command handler: probe-tool delegation with portable fallback."""
 
 from __future__ import annotations
 

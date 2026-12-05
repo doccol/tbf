@@ -1,4 +1,4 @@
-"""Bridge between `tbf` and `doccol/probe` for zero-touch full-design logging and triage.
+"""Bridge between `tbf` and an optional probe tool for zero-touch full-design logging and triage.
 
 When `probe` is available (via PROBE_HOME, PATH, or sibling ../probe), delegates
 `tree`, `changes`, `triage`, and `why` queries to `probe` (which emits JSON on

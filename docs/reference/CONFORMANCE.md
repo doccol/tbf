@@ -95,7 +95,7 @@ Measured end-to-end via `tbf run <tb> --sim <sim> --format json` (includes Pytho
 | `tb_tbf_mem` / `tb_tbf_axil_slave` | 824–904 ms / 778–826 ms | 696–724 ms / 671–679 ms | fails (`unresolved procedure call check_eq`) | Forkline caveat: protected-type method call resolution limitation |
 
 > [!NOTE]
-> **Full-design triage (`--triage`)**: With stock NVC (`nvc 1.24-devel`), `tbf run --triage` captures `fail.fst`, runs `doccol/probe` when `--sig`/`causal_cone` is known (e.g., `tbf verify probe <tb> --action why --sig <SIG> --time <T>`), and otherwise attaches portable wave/hierarchy metadata. Fork NVC (`+probe-postnba` / `+probe-waveonerror` and `tbf_abi_v1`, not installed on this machine) additionally emits `.probe_assert` / `tbf_cone.json` automatically so `probe why auto` localizes RTL root causes with zero extra flags.
+> **Full-design triage (`--triage`)**: With stock NVC (`nvc 1.24-devel`), `tbf run --triage` captures `fail.fst`, runs an optional probe tool when `--sig`/`causal_cone` is known (e.g., `tbf verify probe <tb> --action why --sig <SIG> --time <T>`), and otherwise attaches portable wave/hierarchy metadata. Fork NVC (`+probe-postnba` / `+probe-waveonerror` and `tbf_abi_v1`, not installed on this machine) additionally emits `.probe_assert` / `tbf_cone.json` automatically so `probe why auto` localizes RTL root causes with zero extra flags.
 
 
 <!-- vunit-conformance:begin -->

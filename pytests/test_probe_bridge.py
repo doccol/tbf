@@ -1,4 +1,4 @@
-"""Tests for tbf <-> doccol/probe bridge (probe_bridge.py and `tbf verify probe`)."""
+"""Tests for tbf <-> probe-tool bridge (probe_bridge.py and `tbf verify probe`)."""
 
 from __future__ import annotations
 

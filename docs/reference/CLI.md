@@ -36,7 +36,7 @@ Questa Starter allows one vsim session, so tbf serialises Questa (`-j1` for
 | `flow` | system flows through the Python flow engine (`rig.signals`, `watch`, `assign`), YAML `params:` tables, timing cards/HTML reports, board HIL, signature lockstep |
 | `daemon` | warm simulator session |
 | `gen` | generate a bench (`gen tb`), `shadow`, `rig`, `regs`, `psl`, `signals`, `.tbf.yaml` (`init`) |
-| `verify` | `fuzz`, `shrink`, `fault` (incl. `--campaign` mutation scoring), `metamorphic`, `whatif`, `rewind`, `formal`, `bisect`, `xsim`, `gate` (`--repeat` flake + cross-sim gate), `probe` (`doccol/probe` zero-touch triage) |
+| `verify` | `fuzz`, `shrink`, `fault` (incl. `--campaign` mutation scoring), `metamorphic`, `whatif`, `rewind`, `formal`, `bisect`, `xsim`, `gate` (`--repeat` flake + cross-sim gate), `probe` (optional probe-tool zero-touch triage) |
 | `configs` | YAML profiles, sweeps, pairwise |
 | `cosim` | Python co-simulation channel |
 | `env` | `sims`, `cache`, `sources`, `doctor` |

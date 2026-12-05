@@ -3133,7 +3133,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--triage",
         action="store_true",
-        help="on failure, capture a waveform and attach root-cause triage (doccol/probe or portable fallback)",
+        help="on failure, capture a waveform and attach root-cause triage (probe tool or portable fallback)",
     )
     run.add_argument(
         "--memo",
@@ -3554,7 +3554,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     v_probe = vsub.add_parser(
         "probe",
-        help="zero-touch full-design logging/triage via doccol/probe (portable fallback when absent)",
+        help="zero-touch full-design logging/triage via an optional probe tool (portable fallback when absent)",
     )
     v_probe.add_argument("tb", help="testbench entity name")
     v_probe.add_argument(

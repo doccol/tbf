@@ -1,7 +1,7 @@
 # tbf_abi_v1
 
-Frozen contract between the NVC fork (`doccol/nvc`, built-in runtime
-symbols) and `doccol/fpga-library` (`tbf_hal_nvc_body.vhd` plus the
+Frozen contract between a patched NVC fork (built-in runtime
+symbols) and the tbf HAL (`tbf_hal_nvc_body.vhd` plus the
 Python `tbf_cosim/shm.py` client). This file is the source of truth
 for the landed `tbf_abi_v1` (fork `67023c9dc`, including F1–F5 hooks). A copy lives at `docs/TBF_ABI.md` in the fork and at
 the NVC fork so the VHDL worker can follow or reconcile against it.

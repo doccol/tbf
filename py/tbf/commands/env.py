@@ -167,7 +167,7 @@ def _cmd_env_doctor(args: argparse.Namespace) -> int:
     if sims.get("nvc", {}).get("available") and not nvc_lib_ok:
         hints.append("NVC std/ieee libraries missing at ~/.nvc/lib: symlink build/lib or set NVC_LIBPATH")
     if not probe_info["available"]:
-        hints.append("Optional zero-touch debug: clone doccol/probe next to tbf or set PROBE_HOME")
+        hints.append("Optional zero-touch debug: install probe next to tbf or set PROBE_HOME")
     if not (surfer_bin or gtkwave_bin):
         hints.append("Optional waveform GUI (--gui): install surfer or gtkwave")
     for h in hints:

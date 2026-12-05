@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a VUnit conformance sweep against `doccol/fpga-library`.
+"""Run a VUnit conformance sweep against `fpga-library`.
 
 The committed report is the marked section of ``docs/reference/CONFORMANCE.md``. The
 default ``--out`` refreshes that section. A path with no markers is written

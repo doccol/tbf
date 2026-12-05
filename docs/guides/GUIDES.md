@@ -51,7 +51,7 @@ tbf run tb_tbf_axil_slave -g g_FAIL=1 --sim nvc --format llm
 tbf run tb_my_dut --sim nvc -v
 
 
-# Capture waveform + run root-cause triage (doccol/probe when available, else portable summary)
+# Capture waveform + run root-cause triage (an optional probe tool when available, else a portable summary)
 tbf run tb_tbf_timer -g g_FAULT=1 --sim nvc --triage --format card
 
 # Targeted backward slice on a specific signal@time
