@@ -1,7 +1,7 @@
 --------------------------------------------------------------------------------
 -- tbf_hal_nvc_body.vhd
 -- VHPIDIRECT body of tbf_hal_pkg. Binds to the tbf_abi_v1 symbols exported
--- by fork NVC (see docs/TBF_ABI.md): tbf_abi_version, tbf_abi_caps,
+-- by fork NVC (see docs/reference/TBF_ABI.md): tbf_abi_version, tbf_abi_caps,
 -- tbf_abi_wall_ns, and tbf_shm_*. When a capability bit is 0, the call
 -- falls back to tbf_hal_mem_pkg / file of character. Analyse after
 -- tbf_hal_mem_pkg, library tbf. The CLI compiles this body only for fork
@@ -16,7 +16,7 @@ package body tbf_hal_pkg is
   constant c_2_32 : t_tbf_i64 := 4294967296;
   constant c_2_31 : t_tbf_i64 := 2147483648;
 
-  -- F1 C status codes (docs/TBF_ABI.md). The public HAL codes differ.
+  -- F1 C status codes (docs/reference/TBF_ABI.md). The public HAL codes differ.
   constant c_C_NOT_ATTACHED : integer := -2;
   constant c_C_BAD_ARG      : integer := -3;
   constant c_C_NO_SPACE     : integer := -4;

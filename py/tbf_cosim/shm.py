@@ -6,7 +6,7 @@ slots (including a zero-copy ``memoryview`` into the arena). Uses
 ``multiprocessing.shared_memory`` and ``numpy.frombuffer`` when numpy
 is available.
 
-See ``docs/TBF_ABI.md`` for the on-wire layout.
+See ``docs/reference/TBF_ABI.md`` for the on-wire layout.
 """
 
 from __future__ import annotations

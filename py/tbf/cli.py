@@ -55,10 +55,13 @@ from .sources import tb_dag, tb_sources
 from .workspace import discover_benches, entity_in_file, load_workspace_config
 from .commands import (
     _GUI_MARGIN_NS,
+    _WAVE_FAIL_ONLY,
     _WAVE_REQUEST,
+    _WAVE_SETTLED,
     ViewerCommand,
     _alias,
     _arm_wave_request,
+    attach_fail_events,
     _clip,
     _cmd_cache,
     _cmd_configs_run,
@@ -99,6 +102,7 @@ from .commands import (
     cmd_gate,
     cmd_probe,
     cmd_xsim,
+    clip_events_for_fail,
     cone_signals,
     format_llm,
     gui_focus,
@@ -780,6 +784,7 @@ def merge_runner_keys(
         artifacts["compile_log"] = str(compile_log_path)
     data["artifacts"] = artifacts
     data["runner"] = "tbf-cli"
+    attach_fail_events(data, workdir)
     if data.get("totals") is None and data.get("reason") != "no_summary":
         from .compile_diag import parse_compile_output
 
@@ -1810,6 +1815,15 @@ def _run_isolated_tests(
     legacy = bool(getattr(args, "_is_legacy", False))
     stop_time = getattr(args, "_stop_time", None)
     cache_root = None if getattr(args, "no_cache", False) else repo_root()
+    memo_on = False
+    if _memo_enabled(args):
+        why = _memo_ineligible(args, allow_isolate=True)
+        if why:
+            print(f"tbf memo: off for {why}", file=sys.stderr)
+        else:
+            memo_on = True
+    memo_lock = threading.Lock()
+    memo_state = {"uncertain": False}
 
     def _one_test(test_name: str) -> dict:
         safe = re.sub(r"[^A-Za-z0-9_.-]", "_", test_name)
@@ -1821,6 +1835,56 @@ def _run_isolated_tests(
             flt=test_name,
             keep_going=bool(getattr(args, "keep_going", False)),
         )
+        repro = repro_cmd(
+            f"{args.tb}::{test_name}",
+            args.sim,
+            list(args.generic),
+            list(args.src),
+            netlist=getattr(args, "netlist", None),
+            netlist_entity=getattr(args, "netlist_entity", None),
+        )
+        memo_box = None
+        if memo_on and not memo_state["uncertain"]:
+            from . import memo as _memo
+
+            try:
+                hit_at = time.perf_counter()
+                with memo_lock:
+                    since_ns = time.time_ns()
+                    pk, static = _memo_static(
+                        args, sim, sources, generics, wd, lib_dir, test_name=test_name
+                    )
+                    rec, reason = _memo.find_hit(
+                        _memo.load_records(repo_root(), args.sim, pk), static, repo_root()
+                    )
+                if rec is not None:
+                    wall_ms = _memo_restore_isolated(wd, rec, hit_at)
+                    stored = rec.get("verdict") or {}
+                    status = stored.get("status") or "FAIL"
+                    verdict = "PASS" if status == "PASS" else "FAIL"
+                    print(f"tbf memo: cache=memo {test_name}", file=sys.stderr)
+                    return {
+                        "test": test_name,
+                        "verdict": verdict,
+                        "kind": "pass" if verdict == "PASS" else "fail",
+                        "wall_ms": wall_ms,
+                        "workdir": str(wd),
+                        "repro_cmd": repro,
+                        "rc": int(stored.get("rc", 0 if verdict == "PASS" else 1)),
+                        "cache": "memo",
+                    }
+                if getattr(args, "format", "human") == "human":
+                    print(f"tbf memo: miss ({test_name}: {reason})", file=sys.stderr)
+                memo_box = (pk, static, since_ns)
+            except _memo.MemoUncertain as exc:
+                with memo_lock:
+                    if not memo_state["uncertain"]:
+                        memo_state["uncertain"] = True
+                        print(f"tbf memo: uncertain ({exc}); running", file=sys.stderr)
+                memo_box = None
+            except (OSError, ValueError) as exc:
+                print(f"tbf memo: uncertain ({exc}); running", file=sys.stderr)
+                memo_box = None
         rc, output, wall_ms, _cs = _execute(
             sim,
             wd,
@@ -1838,14 +1902,24 @@ def _run_isolated_tests(
         _record(args, sim, wd, wall_ms, list(args.generic), rc, output)
         kind = _outcome(rc, wd, output)
         verdict = "PASS" if kind == "pass" else "FAIL"
-        repro = repro_cmd(
-            f"{args.tb}::{test_name}",
-            args.sim,
-            list(args.generic),
-            list(args.src),
-            netlist=getattr(args, "netlist", None),
-            netlist_entity=getattr(args, "netlist_entity", None),
-        )
+        if memo_box is not None:
+            pk, static, since_ns = memo_box
+            summary_missing = not (wd / "tbf_summary.json").is_file()
+            final = rc if rc != 0 else (0 if verdict == "PASS" else 1)
+            with memo_lock:
+                _memo_save(
+                    args,
+                    sources,
+                    pk,
+                    static,
+                    final,
+                    verdict,
+                    output,
+                    wd,
+                    wall_ms,
+                    since_ns,
+                    bench_verdict=not summary_missing,
+                )
         return {
             "test": test_name,
             "verdict": verdict,
@@ -1891,7 +1965,8 @@ def _run_isolated_tests(
         for r in rows:
             if fmt == "llm" and r["verdict"] == "PASS":
                 continue
-            print(f"test={r['test']} {r['verdict']} wall_ms={r['wall_ms']}")
+            cached = " cache=memo" if r.get("cache") == "memo" else ""
+            print(f"test={r['test']} {r['verdict']} wall_ms={r['wall_ms']}{cached}")
         print(f"tbf: isolated {passed}/{len(rows)} {status} {args.tb} sim={args.sim}")
         first_fail = next((r for r in rows if r["verdict"] != "PASS"), None)
         if first_fail is not None:
@@ -2012,7 +2087,7 @@ def _memo_enabled(args) -> bool:
     return (getattr(args, "memo", False) or os.environ.get("TBF_MEMO") == "1") and not getattr(args, "no_memo", False)
 
 
-def _memo_ineligible(args) -> str | None:
+def _memo_ineligible(args, *, allow_isolate: bool = False) -> str | None:
     if getattr(args, "wave", None) is not None:
         return "--wave"
     if getattr(args, "gui", False):
@@ -2035,18 +2110,22 @@ def _memo_ineligible(args) -> str | None:
         ("list_tests", "--list-tests"),
         ("isolate_tests", "--isolate-tests"),
     ):
+        if attr == "isolate_tests" and allow_isolate:
+            continue
         if getattr(args, attr, None):
             return flag
     return None
 
 
-def _memo_pk(args, generics) -> str:
+def _memo_pk(args, generics, test_name: str | None = None) -> str:
     from . import memo as _memo
 
     root = repo_root()
     extra: dict[str, object] = {"hal": hal_body_rel()}
     if getattr(args, "filter", None):
         extra["filter"] = str(args.filter)
+    if test_name:
+        extra["test"] = str(test_name)
     if getattr(args, "keep_going", False):
         extra["keep_going"] = True
     if getattr(args, "_is_legacy", False):
@@ -2088,7 +2167,7 @@ def _memo_prefetch_records(root, sim_name, pk):
     return get
 
 
-def _memo_static(args, sim, sources, generics, workdir, lib_dir) -> tuple[str, dict]:
+def _memo_static(args, sim, sources, generics, workdir, lib_dir, test_name: str | None = None) -> tuple[str, dict]:
     from . import memo as _memo
 
     root = repo_root()
@@ -2112,8 +2191,9 @@ def _memo_static(args, sim, sources, generics, workdir, lib_dir) -> tuple[str, d
         lib_sources=default_tbf_sources(),
         lib_proven=lib_dir is not None,
         extra_files=extra_files,
+        test_name=test_name,
     )
-    return _memo_pk(args, generics), static
+    return _memo_pk(args, generics, test_name=test_name), static
 
 
 _EMIT_MARK = "\x1eTBF_MEMO_EMIT "
@@ -2211,6 +2291,7 @@ def memo_save_emitted(sim_name: str, tb: str, miss: dict, workdir: Path, payload
         if moved:
             return "input changed during run: " + ", ".join(moved[:3])
         static, outputs = _memo.split_outputs(static, root, workdir, since_ns)
+        static.pop("_slice_wholes", None)
         record = _memo.make_record(
             static,
             pyrec,
@@ -2229,6 +2310,22 @@ def memo_save_emitted(sim_name: str, tb: str, miss: dict, workdir: Path, payload
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, SyntaxError, _memo.MemoUncertain) as exc:
         return f"not stored ({exc})"
     return "stored"
+
+
+def _memo_restore_isolated(workdir: Path, record: dict, started: float) -> int:
+    """Restore one isolated test's summary and log. Does not start a simulator."""
+    workdir.mkdir(parents=True, exist_ok=True)
+    _clear_run_sidecars(workdir)
+    verdict = record["verdict"]
+    if verdict.get("summary") is not None:
+        data = dict(verdict["summary"])
+        data["cache"] = "memo"
+        data["memo_created"] = record.get("created")
+        (workdir / "tbf_summary.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    _restore_events_jsonl(workdir, verdict)
+    output = verdict.get("output") or ""
+    (workdir / "sim.log").write_text(output if (not output or output.endswith("\n")) else output + "\n", encoding="utf-8")
+    return int((time.perf_counter() - started) * 1000)
 
 
 def _memo_restore(args, sim, workdir, record, started) -> int:
@@ -2286,6 +2383,7 @@ def _memo_save(args, sources, pk, static, rc, status, output, workdir, wall_ms, 
                 print(f"tbf memo: not stored (input changed during run: {', '.join(moved[:3])})", file=sys.stderr)
                 return
             static, outputs = _memo.split_outputs(static, root, workdir, since_ns)
+            static.pop("_slice_wholes", None)
             record = _memo.make_record(
                 static,
                 pyrec,
@@ -2700,6 +2798,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         from .suite import run_suite
 
         return run_suite(args)
+    if getattr(args, "failed", False) or getattr(args, "repro", None):
+        from .repro import apply_failed_rerun
+
+        code = apply_failed_rerun(args)
+        if code is not None:
+            return code
     tb_raw = getattr(args, "tb", None)
     is_glob_tb = isinstance(tb_raw, str) and ("*" in tb_raw or "?" in tb_raw)
     if getattr(args, "discover", False) or is_glob_tb or (not tb_raw and not getattr(args, "src", None)):
@@ -2721,6 +2825,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     finally:
         if token is not None:
             _WAVE_REQUEST.reset(token)
+        _WAVE_FAIL_ONLY.set(False)
+        _WAVE_SETTLED.set(False)
 
 
 def _cmd_run_armed(args: argparse.Namespace) -> int:
@@ -2955,6 +3061,7 @@ def build_parser() -> argparse.ArgumentParser:
     from .daemon import cmd_daemon
     from .fault import cmd_fault
     from .fuzz import cmd_fuzz
+    from .cover_campaign import cmd_cover
     from .metamorphic import cmd_metamorphic
     from .meta import cmd_meta
     from .riggen import cmd_riggen
@@ -3014,6 +3121,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="open Surfer or GTKWave near first_fail_ns when a causal_cone is present, else at time 0",
     )
     run.add_argument(
+        "--wave-on-fail",
+        action="store_true",
+        help="keep a waveform when the run fails (default with --format llm)",
+    )
+    run.add_argument(
+        "--no-wave-on-fail",
+        action="store_true",
+        help="do not keep a waveform on failure (overrides the --format llm default)",
+    )
+    run.add_argument(
         "--triage",
         action="store_true",
         help="on failure, capture a waveform and attach root-cause triage (doccol/probe or portable fallback)",
@@ -3049,6 +3166,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="with --suite or --discover (or omitted <tb>): list testbench/case ids and exit",
     )
     run.add_argument(
+        "--failed",
+        action="store_true",
+        help="rerun tests that failed in <workdir>/isolated_tests.json or tbf_summary.json",
+    )
+    run.add_argument(
+        "--repro",
+        default=None,
+        metavar="PATH",
+        help="rerun failures from PATH (isolated_tests.json, tbf_summary.json, or JUnit XML)",
+    )
+    run.add_argument(
         "--list-tests",
         action="store_true",
         dest="list_tests",
@@ -3058,7 +3186,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--isolate-tests",
         action="store_true",
         dest="isolate_tests",
-        help="run each tbf_run() sub-test in its own parallel simulation from one elaboration",
+        help="run each tbf_run() sub-test in its own parallel simulation from one elaboration; with --memo, one verdict per name",
     )
     run.add_argument(
         "--discover",
@@ -3074,7 +3202,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.set_defaults(func=_cmd_run)
 
     flow = sub.add_parser("flow", help="run a YAML or Python flow spec in simulation or on a board")
-    flow.add_argument("spec", help="YAML flow table or Python flow module")
+    flow.add_argument(
+        "spec",
+        nargs="?",
+        default=None,
+        help="YAML flow table or Python flow module (omit with --peer-report)",
+    )
     flow_mode = flow.add_mutually_exclusive_group()
     flow_mode.add_argument("--sim", choices=("ghdl", "nvc", "fork", "questa"), help="simulator (default: TBF_SIM, .tbf.yaml, questa)")
     flow_mode.add_argument("--board", help="board IP for HIL (UDP peer)")
@@ -3115,6 +3248,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="debug: corrupt this beat on the board to prove localization",
     )
+    from tbf_flow.cli import _add_peer_report_args
+
+    _add_peer_report_args(flow)
     flow.set_defaults(func=_cmd_flow)
 
     daemon = sub.add_parser("daemon", help="keep an elaborated rig warm and stream script commands")
@@ -3245,6 +3381,27 @@ def build_parser() -> argparse.ArgumentParser:
     v_fuzz.add_argument("--seed", type=int, default=1)
     v_fuzz.add_argument("--unit", default="can_ctrl", help="substring used to filter coverage bins")
     v_fuzz.set_defaults(func=_need_tb(cmd_fuzz))
+
+    v_cover = vsub.add_parser(
+        "cover",
+        help="run seeds until coverage v2 goals are met",
+        description="run seeds until coverage v2 goals are met",
+    )
+    add_run_args(v_cover)
+    v_cover.add_argument(
+        "--max-seeds",
+        dest="max_seeds",
+        type=int,
+        default=8,
+        help="maximum seeds to run (default 8; default seed set is 1..max-seeds)",
+    )
+    v_cover.add_argument(
+        "--seeds",
+        type=parse_seeds,
+        default=None,
+        help="A..B, comma list, or mix (1..10,42); default 1..max-seeds",
+    )
+    v_cover.set_defaults(func=_need_tb(cmd_cover))
 
     v_shrink = vsub.add_parser("shrink", help="delta-debug a failing rig script to a 1-minimal op list")
     add_run_args(v_shrink)
@@ -3595,6 +3752,8 @@ def main(argv: list[str] | None = None) -> int:
             and not getattr(args, "suite_list", False)
         ):
             args.format = "card"
+        if hasattr(args, "sim"):
+            args._sim_explicit = args.sim
         apply_default_sim(args)
         resolve_tb(args)
         resolve_out(args)

@@ -1,4 +1,4 @@
-"""Regression tests for the open P2/P3 findings in REVIEW_QUESTA.md (no simulator needed)."""
+"""Regression tests for the open P2/P3 Questa findings (no simulator needed)."""
 
 from __future__ import annotations
 
@@ -103,9 +103,7 @@ def test_format_repro_windows_and_posix(monkeypatch) -> None:
     win = format_repro(["run", "tb_x", "--sim", "nvc"], pythonpath="py", windows=True)
     assert 'set "TBF_PROJECT_ROOT=C:\\proj root" && ' in win
     assert 'set "PYTHONPATH=py" && ' in win
-    assert " -m tbf run tb_x --sim nvc" in win
-    # Windows uses sys.executable, which may end in python3 on a POSIX host.
-    assert "python3 -m tbf" not in win.replace(sys.executable, "PY")
+    assert "python3" not in win and " -m tbf run tb_x --sim nvc" in win
     posix = format_repro(["run", "tb_x", "--sim", "nvc"], pythonpath="py", windows=False)
     assert posix.startswith("'TBF_PROJECT_ROOT=C:\\proj root' PYTHONPATH=py python3 -m tbf run tb_x")
     monkeypatch.delenv("TBF_PROJECT_ROOT")

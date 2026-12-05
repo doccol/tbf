@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Run VUnit conformance sweep against `doccol/fpga-library` and emit docs/VUNIT_CONFORMANCE.md."""
+"""Run a VUnit conformance sweep against `doccol/fpga-library`.
+
+The committed report is the marked section of ``docs/reference/CONFORMANCE.md``. The
+default ``--out`` refreshes that section. A path with no markers is written
+as a standalone document.
+"""
 
 from __future__ import annotations
 
@@ -28,9 +33,13 @@ def _classify_tb(path: Path) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run fpga-library VUnit conformance tracker")
-    ap.add_argument("--fpga-lib", default="/home/antigravity/doccol/fpga-library", help="path to fpga-library")
+    ap.add_argument("--fpga-lib", default=os.environ.get("TBF_FPGA_LIBRARY", ""), help="path to fpga-library (or set TBF_FPGA_LIBRARY)")
     ap.add_argument("--sim", default="nvc", help="simulator (default: nvc)")
-    ap.add_argument("--out", default=str(ROOT / "docs" / "VUNIT_CONFORMANCE.md"), help="markdown output path")
+    ap.add_argument(
+        "--out",
+        default=str(ROOT / "docs" / "reference" / "CONFORMANCE.md"),
+        help="markdown output (refreshes the vunit-conformance markers when present)",
+    )
     ap.add_argument("--limit", type=int, default=0, help="optional max non-OSVVM benches to run")
     args = ap.parse_args()
 
@@ -119,7 +128,24 @@ def main() -> int:
         lines.append(f"| `{tb_ent}` | `{rel}` | **{st}** | {safe_note} |")
 
     out_path = Path(args.out)
-    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    body = "\n".join(lines) + "\n"
+    begin = "<!-- vunit-conformance:begin -->"
+    end = "<!-- vunit-conformance:end -->"
+    existing = out_path.read_text(encoding="utf-8") if out_path.is_file() else ""
+    if begin in existing and end in existing:
+        section = body
+        if section.startswith("# "):
+            section = "#" + section
+        pre, rest = existing.split(begin, 1)
+        _, post = rest.split(end, 1)
+        if not pre.endswith("\n"):
+            pre += "\n"
+        if not post.startswith("\n"):
+            post = "\n" + post
+        out_path.write_text(f"{pre}{begin}\n{section}{end}{post}", encoding="utf-8")
+    else:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(body, encoding="utf-8")
     print(f"PASS={n_pass}/{len(results)} FAIL={n_fail} OSVVM={len(osvvm_tbs)} -> {out_path}")
     return 0
 

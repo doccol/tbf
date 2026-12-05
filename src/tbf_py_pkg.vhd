@@ -1,7 +1,7 @@
 --------------------------------------------------------------------------------
 -- tbf_py_pkg.vhd
 -- Lock-step Python co-simulation over VHDL-2008 textio (library tbf).
--- Wire protocol: lib/tbf/docs/COSIM.md.
+-- Wire protocol: lib/tbf/docs/guides/COSIM.md.
 -- fifo: open/write/close the request pipe, then open/read/close the reply.
 -- file: rewrite the request file, then poll the reply until the sequence
 -- matches or poll_limit is exhausted.

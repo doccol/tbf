@@ -15,7 +15,7 @@ info(msg) is logging_pkg, visible through vunit_context. A passing bench's
 info text is a TBF INFO line. error and failure call tbf_fail: the run
 exits non-zero with TBF FAIL and the message.
 
-docs/ADAPTERS.md lists the shim --src files. logging_pkg.vhd is before
+docs/start/FROM_VUNIT.md lists the shim --src files. logging_pkg.vhd is before
 vunit_context.vhd, and the documented nvc ::pass command is run from that
 list.
 """
@@ -630,7 +630,7 @@ def test_vunit_compat_logging_error_failure(
     assert data["totals"]["failures"] >= 1
 
 
-_ADAPTERS_MD = ROOT / "docs" / "ADAPTERS.md"
+_ADAPTERS_MD = ROOT / "docs" / "start" / "FROM_VUNIT.md"
 _LOGGING_SRC = "adapters/vunit_compat/logging_pkg.vhd"
 _CONTEXT_SRC = "adapters/vunit_compat/vunit_context.vhd"
 
@@ -673,14 +673,17 @@ def _src_paths(command: str) -> list[str]:
 
 
 def _tbf_args(command: str) -> list[str]:
+    """Arguments after the tbf invocation.
+
+    Accepts ``tbf`` or ``python3 -m tbf``, with an optional ``PYTHONPATH=`` prefix.
+    """
     parts = shlex.split(command)
     if parts and parts[0].startswith("PYTHONPATH="):
         parts = parts[1:]
     if parts[:3] == ["python3", "-m", "tbf"]:
         return parts[3:]
-    if parts and parts[0] == "tbf":
-        return parts[1:]
-    raise AssertionError(command)
+    assert parts[:1] == ["tbf"], command
+    return parts[1:]
 
 
 def _logging_before_context(command: str) -> list[str]:

@@ -10,10 +10,10 @@ import sys
 from pathlib import Path
 
 import pytest
-from _tbf_cli_util import sim_home
+from _tbf_cli_util import have, sim_home, sim_params
 
 from tbf.cli import format_llm, merge_runner_keys
-from tbf_cosim.sims import available_sims, get_sim, tbf_lib_dir
+from tbf_cosim.sims import get_sim, tbf_lib_dir
 
 REPO = repo_root()
 
@@ -173,30 +173,40 @@ def _run_tbf(args: list[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_nvc_llm_and_json_formats():
-    if "nvc" not in available_sims():
-        pytest.skip("nvc is not available")
-    failed = _run_tbf(["run", "tb_tbf_core", "--sim", "nvc", "-g", "g_FAIL=1", "--format", "llm"])
+@pytest.mark.parametrize("sim", sim_params())
+def test_llm_and_json_formats(sim, tmp_path):
+    if not have(sim):
+        pytest.skip(f"{sim} is not available")
+    # Own workdirs: the default build/tbf-run/<sim>/tb_tbf_core is shared with
+    # other tests in this process, and a leftover compile there turns --format json into a diag payload.
+    fail_wd = tmp_path / "fail"
+    pass_wd = tmp_path / "ok"
+    failed = _run_tbf(
+        ["run", "tb_tbf_core", "--sim", sim, "-g", "g_FAIL=1", "--format", "llm", "--workdir", str(fail_wd)]
+    )
     assert failed.returncode == 1, failed.stderr
     lines = failed.stdout.splitlines()
     assert 8 <= len(lines) <= 15
     assert any(line.startswith("repro:") and "g_FAIL=1" in line for line in lines)
-    assert all(not line.startswith("** ") and not line.startswith("nvc") for line in lines)
+    assert all(not line.startswith("** ") and not line.startswith(sim) for line in lines)
     assert failed.stderr == "" or not any(line.startswith("** ") for line in failed.stderr.splitlines())
-    parsed = _run_tbf(["run", "tb_tbf_core", "--sim", "nvc", "--format", "json"])
+    parsed = _run_tbf(
+        ["run", "tb_tbf_core", "--sim", sim, "--format", "json", "--workdir", str(pass_wd)]
+    )
     assert parsed.returncode == 0, parsed.stderr
     data = json.loads(parsed.stdout)
-    assert data["sim"] == "nvc"
+    assert data["sim"] == sim
     assert list(parsed.stdout.strip().splitlines())[0].lstrip().startswith("{")
-    work = REPO / "build" / "tbf-run" / "nvc" / "tb_tbf_core" / "tbf_summary.json"
+    work = pass_wd / "tbf_summary.json"
     on_disk = json.loads(work.read_text(encoding="utf-8"))
     assert "repro_cmd" in on_disk
     assert on_disk["sim_version"]
     assert on_disk["schema_version"] == 2
-    assert "--sim nvc" in on_disk["repro_cmd"]
+    assert f"--sim {sim}" in on_disk["repro_cmd"]
 
 
 def test_fork_fail_records_wave_file():
+    # fork: default run writes fail.fst with a 20 us wave-on-error window; Questa writes fail.vcd only when a wave was requested.
     fork = get_sim("fork")
     if not fork.available():
         pytest.skip(f"fork nvc is not available ({fork.binary})")

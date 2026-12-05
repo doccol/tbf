@@ -1,6 +1,6 @@
 """Value tokens and request/response lines for the tbf co-sim wire protocol.
 
-Normative rules live in ``lib/tbf/docs/COSIM.md``. Tokens are a single
+Normative rules live in ``lib/tbf/docs/guides/COSIM.md``. Tokens are a single
 whitespace-free word. Strings are percent-escaped. Reals use Python's
 ``%.17e`` form (a decimal point and an exponent) so VHDL ``real'value`` accepts
 them. ``inf`` and ``nan`` are rejected.

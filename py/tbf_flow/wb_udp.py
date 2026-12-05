@@ -18,7 +18,7 @@ BRIDGE_ID = 0x57420003
 
 PERIOD_BASE = 0x80000300
 TIMEOUT_BASE = 0x80000320
-# dbg_sig_misr window signature (lib/tbf/docs/LOCKSTEP.md); offsets live in tbf.sig.
+# dbg_sig_misr window signature (docs/guides/hardware/HIL.md); offsets live in tbf.sig.
 SIG_BASE = 0x80000340
 ID_SIG = 0xDB61C600
 ID_PERIOD = 0xDB61C400

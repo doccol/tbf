@@ -5,7 +5,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 W=$(mktemp -d /tmp/tbf-ffi.XXXXXX); cd "$W"
 gcc -shared -fPIC -o libshim.so "$HERE/shim.c" || exit 1
 export HOME="${HOME:-${TMPDIR:-/tmp}}"
-# GHDL: needs a gcc/llvm backend for -Wl,...; the box build is mcode.
+# GHDL: needs a gcc/llvm backend for -Wl,...; a typical mcode build cannot use VHPIDIRECT.
 ghdl -a --std=08 "$HERE/tb_ffi.vhd" && ghdl -e --std=08 tb_ffi
 if ghdl -r --std=08 tb_ffi 2>&1 | grep -q "FFI PASS"; then echo "ghdl: PASS"; else
   if LD_PRELOAD=$PWD/libshim.so ghdl -r --std=08 tb_ffi 2>&1 | grep -q "FFI PASS"; then echo "ghdl: PASS (LD_PRELOAD)"; else echo "ghdl(mcode): FAIL, user VHPIDIRECT not resolvable"; fi; fi

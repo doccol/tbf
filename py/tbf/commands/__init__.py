@@ -35,9 +35,12 @@ from .probe import cmd_probe
 from .watch import run_watch_loop
 from .wave import (
     _GUI_MARGIN_NS,
+    _WAVE_FAIL_ONLY,
     _WAVE_REQUEST,
+    _WAVE_SETTLED,
     ViewerCommand,
     _arm_wave_request,
+    attach_fail_events,
     _default_wave_name,
     _focus_window,
     _gui_headless,
@@ -50,6 +53,7 @@ from .wave import (
     _wave_arg,
     _wave_artifact,
     build_viewer_command,
+    clip_events_for_fail,
     cone_signals,
     gui_focus,
     open_wave_gui,

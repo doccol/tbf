@@ -40,7 +40,8 @@ def bash_posix(path: Path, bash: str) -> str:
 
 
 REPO = repo_root()
-SIMS = ("ghdl", "nvc", "fork")
+# questa is detected the same way as ``--tbf-sims``: QUESTA_DIR, then QDIR, then vsim on PATH.
+SIMS = ("ghdl", "nvc", "fork", "questa")
 
 
 def _missing_files(paths: tuple[Path, ...]) -> list[str]:

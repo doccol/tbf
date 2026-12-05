@@ -1,7 +1,7 @@
 --------------------------------------------------------------------------------
 -- tbf_rand_pkg.vhd
--- Constrained-random for the tbf core. VHDL-2008 only, no OSVVM, no vendor
--- attributes. Three protected types:
+-- Constrained-random for the tbf core. VHDL-2008 only, no vendor attributes.
+-- Three protected types:
 --   t_tbf_rand  : combined Lehmer PRNG (L'Ecuyer 1988, two Schrage steps),
 --                 integer-only and bit-identical on GHDL, NVC and Questa.
 --                 Not cryptographic. Period is about 2**61. Unbiased ranges,
@@ -69,6 +69,9 @@ package tbf_rand_pkg is
 
   -- Coverage v2. Integer bins only. One registry, published into
   -- tbf_summary.json as "coverage" when at least one coverpoint exists.
+  -- Each object keeps name, kind, bins, hit, pct, goal, and "missed":
+  -- up to 8 zero-hit bins as {"lo","hi"}. "missed_more" is true when
+  -- that list was cut. A closed point has "missed": [].
   -- Define every bin before the cross. A cross bin is one pair of bin
   -- indices; tbf_cx_ignore drops a pair from the product. Sample with
   -- tbf_cov_sample so both points and the cross update together.
@@ -432,6 +435,9 @@ package body tbf_rand_pkg is
   constant c_Cov_X    : natural := 4;
   constant c_Cov_Ign  : natural := 16;
   constant c_Cov_Cell : natural := 256;
+  -- Zero-hit bins published per coverpoint or cross. The rest set missed_more.
+  constant c_Missed_Cap : natural := 8;
+  constant c_Cov_Json : natural := 12000;
 
   function f_cov_u (n : natural) return string is
     variable s : string(1 to 10);
@@ -657,10 +663,97 @@ package body tbf_rand_pkg is
       end if;
     end procedure p_write_pct;
 
+    -- Signed image. f_cov_u is natural-only; integer'low does not negate.
+    procedure p_write_int (l : inout line; v : integer) is
+      variable mag : natural;
+    begin
+      if v < 0 then
+        write(l, string'("-"));
+        if v = integer'low then
+          write(l, string'("2147483648"));
+          return;
+        end if;
+        mag := -v;
+      else
+        mag := v;
+      end if;
+      write(l, f_cov_u(mag));
+    end procedure p_write_int;
+
+    procedure p_write_missed_item (l : inout line; lo, hi : integer; first : inout boolean) is
+    begin
+      if not first then
+        write(l, string'(", "));
+      end if;
+      first := false;
+      write(l, string'("{""lo"": "));
+      p_write_int(l, lo);
+      write(l, string'(", ""hi"": "));
+      p_write_int(l, hi);
+      write(l, string'("}"));
+    end procedure p_write_missed_item;
+
+    -- Zero-hit bins, capped. A cross bin is the pair of bin indices (lo, hi).
+    procedure p_write_missed_pt (l : inout line; id : natural) is
+      variable n : natural := 0;
+      variable more : boolean := false;
+      variable first : boolean := true;
+    begin
+      write(l, string'(", ""missed"": ["));
+      for i in 0 to v_pt(id).nbin - 1 loop
+        if v_pt(id).cnt(i) = 0 then
+          if n >= c_Missed_Cap then
+            more := true;
+            exit;
+          end if;
+          p_write_missed_item(l, v_pt(id).lo(i), v_pt(id).hi(i), first);
+          n := n + 1;
+        end if;
+      end loop;
+      write(l, string'("]"));
+      if more then
+        write(l, string'(", ""missed_more"": true"));
+      end if;
+    end procedure p_write_missed_pt;
+
+    procedure p_write_missed_xs (l : inout line; id : natural) is
+      variable n, idx : natural := 0;
+      variable more : boolean := false;
+      variable first : boolean := true;
+      variable miss : boolean;
+    begin
+      write(l, string'(", ""missed"": ["));
+      for a in 0 to v_xs(id).na - 1 loop
+        for c in 0 to v_xs(id).nb - 1 loop
+          if not f_ignored(id, a, c) then
+            idx := a * v_xs(id).nb + c;
+            -- `and`/`or` are not short-circuit; keep the cell read in range.
+            miss := true;
+            if idx < c_Cov_Cell then
+              miss := v_cell(id, idx) = 0;
+            end if;
+            if miss then
+              if n >= c_Missed_Cap then
+                more := true;
+                exit;
+              end if;
+              p_write_missed_item(l, a, c, first);
+              n := n + 1;
+            end if;
+          end if;
+        end loop;
+        exit when more;
+      end loop;
+      write(l, string'("]"));
+      if more then
+        write(l, string'(", ""missed_more"": true"));
+      end if;
+    end procedure p_write_missed_xs;
+
     procedure p_publish is
       variable l : line;
       variable n : natural;
-      variable buf : string(1 to 4000);
+      variable buf : string(1 to c_Cov_Json);
       variable first : boolean := true;
       variable bins, hit : natural;
     begin
@@ -687,6 +780,7 @@ package body tbf_rand_pkg is
           p_write_pct(l, hit, bins);
           write(l, string'(", ""goal"": "));
           write(l, f_cov_u(v_pt(i).goal));
+          p_write_missed_pt(l, i);
           write(l, string'("}"));
         end if;
       end loop;
@@ -708,6 +802,7 @@ package body tbf_rand_pkg is
           p_write_pct(l, hit, bins);
           write(l, string'(", ""goal"": "));
           write(l, f_cov_u(v_xs(i).goal));
+          p_write_missed_xs(l, i);
           write(l, string'("}"));
         end if;
       end loop;

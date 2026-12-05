@@ -26,11 +26,11 @@ from tbf import memo, suite
 from tbf_cosim.sims import tbf_lib_dir, tbf_relpath
 from tbf.suite import Case
 
-from _tbf_cli_util import REPO, have, run_tbf
+from _tbf_cli_util import REPO, have, run_tbf, sim_params
 
 LIB = tbf_lib_dir()
 
-_GHDL_MISSING = shutil.which("ghdl") is None and not (Path.home() / ".local" / "bin" / "ghdl").exists()
+_GHDL_MISSING = shutil.which("ghdl") is None and not Path.home() / ".local" / "bin" / "ghdl".exists()
 needs_ghdl = pytest.mark.skipif(_GHDL_MISSING, reason="ghdl is not on PATH")
 needs_git = pytest.mark.skipif(not git_works(), reason="git does not run in this environment")
 
@@ -477,49 +477,57 @@ def _run(args: list[str]) -> subprocess.CompletedProcess[str]:
     return run_tbf(args)
 
 
-@needs_ghdl
-def test_cli_memo_hit_pass_and_fail(tmp_path):
+def _need_sim(sim: str) -> None:
+    if not have(sim):
+        pytest.skip(f"{sim} is not available")
+
+
+@pytest.mark.parametrize("sim", sim_params())
+def test_cli_memo_hit_pass_and_fail(sim, tmp_path):
+    _need_sim(sim)
     work = tmp_path / "pass"
-    first = _run(["run", "tb_tbf_core", "--sim", "ghdl", "--memo", "--workdir", str(work)])
+    first = _run(["run", "tb_tbf_core", "--sim", sim, "--memo", "--workdir", str(work)])
     assert first.returncode == 0, first.stdout + first.stderr
     line = _status_line(first.stdout, "PASS")
     assert "cache=" in line and "cache=memo" not in line
-    second = _run(["run", "tb_tbf_core", "--sim", "ghdl", "--memo", "--workdir", str(work)])
+    second = _run(["run", "tb_tbf_core", "--sim", sim, "--memo", "--workdir", str(work)])
     assert second.returncode == 0, second.stdout + second.stderr
     assert _status_line(second.stdout, "PASS").endswith("cache=memo")
     summary = json.loads((work / "tbf_summary.json").read_text(encoding="utf-8"))
     assert summary["cache"] == "memo"
 
     fail_work = tmp_path / "fail"
-    fail1 = _run(["run", "tb_tbf_core", "--sim", "ghdl", "--memo", "--workdir", str(fail_work), "-g", "g_FAIL=1"])
+    fail1 = _run(["run", "tb_tbf_core", "--sim", sim, "--memo", "--workdir", str(fail_work), "-g", "g_FAIL=1"])
     assert fail1.returncode == 1, fail1.stdout + fail1.stderr
-    fail2 = _run(["run", "tb_tbf_core", "--sim", "ghdl", "--memo", "--workdir", str(fail_work), "-g", "g_FAIL=1"])
+    fail2 = _run(["run", "tb_tbf_core", "--sim", sim, "--memo", "--workdir", str(fail_work), "-g", "g_FAIL=1"])
     assert fail2.returncode == 1, fail2.stdout + fail2.stderr
     assert _status_line(fail2.stdout, "FAIL").endswith("cache=memo")
     assert "TBF FAIL tb_tbf_core.deliberate_fail" in fail2.stdout
 
 
-@needs_ghdl
-def test_cli_no_memo_and_env(tmp_path, monkeypatch):
+@pytest.mark.parametrize("sim", sim_params())
+def test_cli_no_memo_and_env(sim, tmp_path, monkeypatch):
+    _need_sim(sim)
     work = tmp_path / "env"
     monkeypatch.setenv("TBF_MEMO", "1")
-    first = _run(["run", "tb_tbf_core", "--sim", "ghdl", "--workdir", str(work)])
+    first = _run(["run", "tb_tbf_core", "--sim", sim, "--workdir", str(work)])
     assert first.returncode == 0, first.stdout + first.stderr
     assert "cache=memo" not in _status_line(first.stdout, "PASS")
-    second = _run(["run", "tb_tbf_core", "--sim", "ghdl", "--workdir", str(work)])
+    second = _run(["run", "tb_tbf_core", "--sim", sim, "--workdir", str(work)])
     assert second.returncode == 0, second.stdout + second.stderr
     assert _status_line(second.stdout, "PASS").endswith("cache=memo")
-    third = _run(["run", "tb_tbf_core", "--sim", "ghdl", "--no-memo", "--workdir", str(work)])
+    third = _run(["run", "tb_tbf_core", "--sim", sim, "--no-memo", "--workdir", str(work)])
     assert third.returncode == 0, third.stdout + third.stderr
     assert not _status_line(third.stdout, "PASS").endswith("cache=memo")
 
 
-@needs_ghdl
-def test_cli_memo_src_edit_invalidates(tmp_path):
+@pytest.mark.parametrize("sim", sim_params())
+def test_cli_memo_src_edit_invalidates(sim, tmp_path):
+    _need_sim(sim)
     src = tmp_path / "tb_tbf_core.vhd"
     shutil.copyfile(LIB / "examples" / "tb_tbf_core.vhd", src)
     work = tmp_path / "src"
-    args = ["run", "tb_tbf_core", "--sim", "ghdl", "--memo", "--workdir", str(work), "--src", str(src)]
+    args = ["run", "tb_tbf_core", "--sim", sim, "--memo", "--workdir", str(work), "--src", str(src)]
     first = _run(args)
     assert first.returncode == 0, first.stdout + first.stderr
     second = _run(args)
@@ -532,13 +540,19 @@ def test_cli_memo_src_edit_invalidates(tmp_path):
     assert "tbf memo: miss (static differs: files" in third.stderr
 
 
-@needs_ghdl
-def test_cli_memo_ineligible(tmp_path):
+@pytest.mark.parametrize("sim", sim_params())
+def test_cli_memo_ineligible(sim, tmp_path):
+    _need_sim(sim)
     work = tmp_path / "seeds"
-    proc = _run(["run", "tb_tbf_core", "--sim", "ghdl", "--memo", "--seeds", "1..2", "--workdir", str(work)])
+    args = ["run", "tb_tbf_core", "--sim", sim, "--memo", "--seeds", "1..2", "--workdir", str(work)]
+    # --seeds is parallel by default. Questa Starter allows one vsim session.
+    if sim == "questa":
+        args.extend(["-j", "1"])
+    proc = _run(args)
     assert "tbf memo: off for --seeds" in proc.stderr
 
 
+# ghdl+nvc: a memo record is keyed by simulator, so the nvc run must not replay the ghdl hit.
 @needs_ghdl
 @pytest.mark.skipif(not have("nvc"), reason="nvc is not available")
 def test_cli_memo_per_simulator(tmp_path):
@@ -551,20 +565,21 @@ def test_cli_memo_per_simulator(tmp_path):
     assert not _status_line(nvc.stdout, "PASS").endswith("cache=memo")
 
 
-@needs_ghdl
-def test_cli_affected_since_inprocess(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("sim", sim_params())
+def test_cli_affected_since_inprocess(sim, tmp_path, monkeypatch, capsys):
+    _need_sim(sim)
     from tbf import cli
 
     monkeypatch.setattr(memo, "git_changed", lambda root, ref: set())
-    rc = cli.main(["run", "tb_tbf_core", "--sim", "ghdl", "--affected-since", "HEAD", "--workdir", str(tmp_path / "w0")])
+    rc = cli.main(["run", "tb_tbf_core", "--sim", sim, "--affected-since", "HEAD", "--workdir", str(tmp_path / "w0")])
     out = capsys.readouterr().out
     assert rc == 0
-    assert "tbf: SKIP tb_tbf_core sim=ghdl unaffected since HEAD" in out
+    assert f"tbf: SKIP tb_tbf_core sim={sim} unaffected since HEAD" in out
 
     def run_with(changed: set[str], name: str) -> str:
         monkeypatch.setattr(memo, "git_changed", lambda root, ref, changed=changed: set(changed))
         rc_run = cli.main(
-            ["run", "tb_tbf_core", "--sim", "ghdl", "--affected-since", "HEAD", "--workdir", str(tmp_path / name)]
+            ["run", "tb_tbf_core", "--sim", sim, "--affected-since", "HEAD", "--workdir", str(tmp_path / name)]
         )
         captured = capsys.readouterr().out
         assert rc_run == 0, captured
@@ -572,17 +587,21 @@ def test_cli_affected_since_inprocess(tmp_path, monkeypatch, capsys):
 
     assert "tbf: PASS tb_tbf_core" in run_with({tbf_relpath("examples", "tb_tbf_core.vhd")}, "w1")
     skipped = run_with({tbf_relpath("examples", "tb_tbf_uart.vhd")}, "w2")
-    assert "tbf: SKIP tb_tbf_core sim=ghdl unaffected since HEAD" in skipped
+    assert f"tbf: SKIP tb_tbf_core sim={sim} unaffected since HEAD" in skipped
     assert "tbf: PASS tb_tbf_core" in run_with({tbf_relpath("src", "tbf_pkg.vhd")}, "w3")
 
 
-@needs_ghdl
-def test_suite_memo_second_pass_all_memo():
-    first = _run(["run", "--suite", "run_all", "--sim", "ghdl", "--memo", "-j", "2"])
+@pytest.mark.parametrize("sim", sim_params())
+def test_suite_memo_second_pass_all_memo(sim):
+    _need_sim(sim)
+    # Questa Starter allows one vsim session, so this pass uses -j1.
+    # tbf also caps questa to -j1 on Windows when a higher -j is requested.
+    jobs = "1" if sim == "questa" else "2"
+    first = _run(["run", "--suite", "run_all", "--sim", sim, "--memo", "-j", jobs])
     assert first.returncode == 0, first.stdout[-4000:] + first.stderr[-2000:]
-    second = _run(["run", "--suite", "run_all", "--sim", "ghdl", "--memo", "-j", "2"])
+    second = _run(["run", "--suite", "run_all", "--sim", sim, "--memo", "-j", jobs])
     assert second.returncode == 0, second.stdout[-4000:] + second.stderr[-2000:]
-    summary_path = REPO / "build" / "tbf-suite" / "ghdl" / "suite_summary.json"
+    summary_path = REPO / "build" / "tbf-suite" / sim / "suite_summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     assert summary["fail"] == 0
     # LRM trap runs stop before any bench verdict is written, so they always rerun.
@@ -601,14 +620,15 @@ def test_find_hit_requires_bench_verdict(tmp_path):
     assert hit is rec, why
 
 
-@needs_ghdl
-def test_cli_memo_tool_error_not_stored(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("sim", sim_params())
+def test_cli_memo_tool_error_not_stored(sim, tmp_path, monkeypatch, capsys):
     """A simulator/tool error (e.g. Questa license refused) must not be memoized.
 
     Regression: on Windows a nodelocked-license refusal exited 1 without
     tbf_summary.json and was stored as a FAIL verdict, so the next --memo
     run replayed the infrastructure failure instead of simulating.
     """
+    _need_sim(sim)
     from tbf import cli
 
     calls = []
@@ -619,11 +639,11 @@ def test_cli_memo_tool_error_not_stored(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(cli, "_execute", fake_execute)
     work = tmp_path / "lic"
-    argv = ["run", "tb_tbf_core", "--sim", "ghdl", "--memo", "--workdir", str(work)]
+    argv = ["run", "tb_tbf_core", "--sim", sim, "--memo", "--workdir", str(work)]
     assert cli.main(argv) == 1
     capsys.readouterr()
     store = Path(os.environ["TBF_MEMO_DIR"])
-    assert not list((store / "ghdl").glob("*.json")), "tool error was stored as a verdict"
+    assert not list((store / sim).glob("*.json")), "tool error was stored as a verdict"
     assert cli.main(argv) == 1
     out = capsys.readouterr().out
     assert "cache=memo" not in out
@@ -684,7 +704,7 @@ def test_stat_index_skips_recent_ctime(tmp_path):
     Regression: the racy guard looked only at mtime. A same-size rewrite that
     restores the mtime (cp -p, tar x) within one coarse ctime tick of the
     indexing left an identical signature, so the old hash came back (seen as a
-    flaky test_stat_index_racy_guard on the box).
+    flaky test_stat_index_racy_guard on Linux).
     """
     root = tmp_path / "root"
     root.mkdir()
@@ -745,33 +765,34 @@ def test_record_prewarm_identical(tmp_path):
     assert _trace(False) == _trace(True)
 
 
-@needs_ghdl
-def test_suite_emit_probe_miss_then_store(tmp_path, monkeypatch):
+@pytest.mark.parametrize("sim", sim_params())
+def test_suite_emit_probe_miss_then_store(sim, tmp_path, monkeypatch):
     """Suite path: probe miss gives the key, the child (TBF_MEMO_EMIT=1) only emits, the parent stores."""
+    _need_sim(sim)
     from tbf import cli
 
     work = tmp_path / "W"
     misses: list = []
-    assert cli.memo_probe("tb_tbf_core", "ghdl", [], work, miss_out=misses) is None
+    assert cli.memo_probe("tb_tbf_core", sim, [], work, miss_out=misses) is None
     assert len(misses) == 1 and set(misses[0]) == {"pk", "static", "since_ns"}
 
     monkeypatch.setenv("TBF_MEMO_EMIT", "1")
-    child = _run(["run", "tb_tbf_core", "--sim", "ghdl", "--memo", "--workdir", str(work)])
+    child = _run(["run", "tb_tbf_core", "--sim", sim, "--memo", "--workdir", str(work)])
     monkeypatch.delenv("TBF_MEMO_EMIT")
     assert child.returncode == 0, child.stdout + child.stderr
     out, payload = cli.split_emit(child.stdout)
     assert payload is not None and payload["rc"] == 0 and payload["bench_verdict"]
     assert cli._EMIT_MARK not in out and "tbf: PASS tb_tbf_core" in out
     store = Path(os.environ["TBF_MEMO_DIR"])
-    assert not list((store / "ghdl").glob("*.json")), "the emitting child must not store"
+    assert not list((store / sim).glob("*.json")), "the emitting child must not store"
 
     # Wrong bench in the payload: refused.
     bad = dict(payload, tb="tb_tbf_uart")
-    assert cli.memo_save_emitted("ghdl", "tb_tbf_core", misses[0], work, bad) == "emit does not match"
+    assert cli.memo_save_emitted(sim, "tb_tbf_core", misses[0], work, bad) == "emit does not match"
     # No bench verdict (tool error): refused.
-    assert cli.memo_save_emitted("ghdl", "tb_tbf_core", misses[0], work, dict(payload, bench_verdict=False)) == "no bench verdict"
-    assert cli.memo_save_emitted("ghdl", "tb_tbf_core", misses[0], work, payload) == "stored"
-    nxt = _run(["run", "tb_tbf_core", "--sim", "ghdl", "--memo", "--workdir", str(work)])
+    assert cli.memo_save_emitted(sim, "tb_tbf_core", misses[0], work, dict(payload, bench_verdict=False)) == "no bench verdict"
+    assert cli.memo_save_emitted(sim, "tb_tbf_core", misses[0], work, payload) == "stored"
+    nxt = _run(["run", "tb_tbf_core", "--sim", sim, "--memo", "--workdir", str(work)])
     assert nxt.returncode == 0, nxt.stdout + nxt.stderr
     assert _status_line(nxt.stdout, "PASS").endswith("cache=memo")
 

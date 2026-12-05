@@ -1,6 +1,6 @@
 """Python side of the tbf VHDL co-simulation channel.
 
-See ``lib/tbf/docs/COSIM.md`` for the wire protocol. A ``Session`` compiles and
+See ``lib/tbf/docs/guides/COSIM.md`` for the wire protocol. A ``Session`` compiles and
 runs a simulator next to a ``CosimServer``. Handlers are ordinary callables
 registered on a ``Registry``.
 """

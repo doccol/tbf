@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from _tbf_cli_util import sim_home
+from _tbf_cli_util import have, sim_home, sim_params
 
 from tbf.cache import lib_key, sim_version
 from tbf.cli import _apply_data_dir, repo_root
@@ -80,19 +80,24 @@ def test_apply_data_dir_uses_resolved_src(tmp_path):
     assert _apply_data_dir([str(other.resolve())], {}) == {}
 
 
-def test_lib_key_changes_when_src_bytes_change(tmp_path, monkeypatch):
-    if "nvc" not in available_sims():
-        pytest.skip("nvc is not available")
+def _skip_missing(sim: str) -> None:
+    if not have(sim):
+        pytest.skip(f"{sim} is not available")
+
+
+@pytest.mark.parametrize("sim", sim_params())
+def test_lib_key_changes_when_src_bytes_change(sim, tmp_path, monkeypatch):
+    _skip_missing(sim)
     real = tbf_lib_dir() / "src"
     dest = tmp_path / "src"
     dest.mkdir()
     for path in real.glob("*.vhd"):
         shutil.copyfile(path, dest / path.name)
     monkeypatch.setattr("tbf.cache.tbf_lib_dir", lambda: tmp_path)
-    before = lib_key("nvc")
+    before = lib_key(sim)
     pkg = dest / "tbf_pkg.vhd"
     pkg.write_bytes(pkg.read_bytes() + b"\n-- key probe\n")
-    after = lib_key("nvc")
+    after = lib_key(sim)
     assert before != after
 
 
@@ -117,10 +122,9 @@ def _wall_ms(output: str) -> int:
     raise AssertionError(output)
 
 
-@pytest.mark.parametrize("sim", ["nvc", "ghdl"])
+@pytest.mark.parametrize("sim", sim_params())
 def test_cached_run_twice(sim: str):
-    if sim not in available_sims():
-        pytest.skip(f"{sim} is not available")
+    _skip_missing(sim)
     first = _run_tbf(["run", "tb_tbf_core", "--sim", sim])
     print(first.stdout)
     print(first.stderr, file=sys.stderr)
@@ -141,12 +145,12 @@ def test_cached_run_twice(sim: str):
     assert "tbf: FAIL tb_tbf_core" in failed.stdout
 
 
+@pytest.mark.parametrize("sim", sim_params())
 @pytest.mark.parametrize("flag,expect", [(None, "fifo"), ("file", "file")])
-def test_cosim_mode_default_is_fast_transport(flag, expect, tmp_path):
+def test_cosim_mode_default_is_fast_transport(sim, flag, expect, tmp_path):
     """The CLI used to force file mode for co-sim (15-80 ms/call on Windows).
     Default is now auto: POSIX fifo or Windows named pipe; --cosim-mode file still works."""
-    if "nvc" not in available_sims():
-        pytest.skip("nvc is not available")
+    _skip_missing(sim)
     from tbf_cosim.server import resolve_mode
     try:
         auto = resolve_mode("auto")
@@ -154,7 +158,7 @@ def test_cosim_mode_default_is_fast_transport(flag, expect, tmp_path):
         auto = "file"
     if flag is None:
         expect = auto
-    args = ["run", "tb_tbf_py_bench", "--sim", "nvc", "-g", "g_N=20", "--workdir", str(tmp_path)]
+    args = ["run", "tb_tbf_py_bench", "--sim", sim, "-g", "g_N=20", "--workdir", str(tmp_path)]
     if flag:
         args += ["--cosim-mode", flag]
     env_mode = os.environ.pop("TBF_COSIM_MODE", None)
@@ -183,14 +187,14 @@ def _run_tbf_at(cwd: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_relative_src_and_workdir_resolved_before_chdir(tmp_path):
+@pytest.mark.parametrize("sim", sim_params())
+def test_relative_src_and_workdir_resolved_before_chdir(sim, tmp_path):
     """Relative --src/--workdir must be resolved against the caller's cwd.
 
     The CLI no longer chdirs to the repo root. A file next to the caller
     must still be found, and --workdir must be created under that cwd.
     """
-    if "nvc" not in available_sims():
-        pytest.skip("nvc is not available")
+    _skip_missing(sim)
     src = tmp_path / "outside.vhd"
     src.write_text(
         "entity outside is end entity;\narchitecture a of outside is begin end;\n",
@@ -198,7 +202,7 @@ def test_relative_src_and_workdir_resolved_before_chdir(tmp_path):
     )
     proc = _run_tbf_at(
         tmp_path,
-        ["run", "outside", "--sim", "nvc", "--src", "outside.vhd", "--workdir", "out", "--no-cache"],
+        ["run", "outside", "--sim", sim, "--src", "outside.vhd", "--workdir", "out", "--no-cache"],
     )
     combined = proc.stdout + proc.stderr
     assert "missing testbench source" not in combined, combined
@@ -225,10 +229,10 @@ def test_run_accepts_sim_questa():
         assert proc.returncode in (0, 1, 2)
 
 
-def test_relative_handlers_resolved_before_chdir(tmp_path):
+@pytest.mark.parametrize("sim", sim_params())
+def test_relative_handlers_resolved_before_chdir(sim, tmp_path):
     """Relative --handlers must be resolved against the caller cwd, with no chdir."""
-    if "nvc" not in available_sims():
-        pytest.skip("nvc is not available")
+    _skip_missing(sim)
     marker = tmp_path / "handler_loaded.txt"
     handler = tmp_path / "extra_handlers.py"
     handler.write_text(
@@ -242,7 +246,7 @@ def test_relative_handlers_resolved_before_chdir(tmp_path):
             "run",
             "tb_tbf_py_bench",
             "--sim",
-            "nvc",
+            sim,
             "-g",
             "g_N=2",
             "--handlers",
@@ -252,14 +256,19 @@ def test_relative_handlers_resolved_before_chdir(tmp_path):
         ],
     )
     combined = proc.stdout + proc.stderr
-    assert "No such file" not in combined and "not found" not in combined.lower(), combined
+    # questa: a vsim transcript can say "not found" for an unrelated library lookup.
+    if sim != "questa":
+        assert "No such file" not in combined and "not found" not in combined.lower(), combined
     assert marker.is_file(), combined
     assert proc.returncode == 0, combined
 
 
 
 def test_elab_cache_nvc_rerun_under_50ms(tmp_path):
-    """A cached elaborated work library must rerun tb_tbf_core far faster than a re-elab."""
+    """A cached elaborated work library must rerun tb_tbf_core far faster than a re-elab.
+
+    nvc: the median wall-time bound is an NVC elab-cache measurement.
+    """
     if "nvc" not in available_sims():
         pytest.skip("nvc is not available")
     wd = tmp_path / "run"
@@ -278,7 +287,7 @@ def test_elab_cache_nvc_rerun_under_50ms(tmp_path):
     times.sort()
     median = times[1]
     print(f"nvc elab-cache wall_ms={times} median={median}", file=sys.stderr)
-    # Idle box measured 33-37 ms. The official box suite at b0d10ba saw
+    # Idle Linux host measured 33-37 ms. The official Linux suite at b0d10ba saw
     # median 68 ms (times=[49, 68, 114]) under load; a cache miss is
     # seconds. Use 150 ms on Linux so the full-suite gate does not flake,
     # while still catching a re-elaborate.
@@ -294,24 +303,27 @@ def test_elab_cache_nvc_rerun_under_50ms(tmp_path):
         )
 
 
-def test_elab_key_changes_with_sources_and_generics(tmp_path):
-    if "nvc" not in available_sims():
-        pytest.skip("nvc is not available")
+@pytest.mark.parametrize("sim", sim_params())
+def test_elab_key_changes_with_sources_and_generics(sim, tmp_path):
+    _skip_missing(sim)
     from tbf.cache import elab_key
 
     src = tmp_path / "tb.vhd"
     src.write_text("entity tb is end;", encoding="utf-8")
-    base = elab_key("nvc", [str(src)], "tb", {"g_N": "1"})
+    base = elab_key(sim, [str(src)], "tb", {"g_N": "1"})
     src.write_text("entity tb is end; -- changed\n", encoding="utf-8")
-    assert elab_key("nvc", [str(src)], "tb", {"g_N": "1"}) != base
+    assert elab_key(sim, [str(src)], "tb", {"g_N": "1"}) != base
     src.write_text("entity tb is end;", encoding="utf-8")
-    assert elab_key("nvc", [str(src)], "tb", {"g_N": "1"}) == base
-    assert elab_key("nvc", [str(src)], "tb", {"g_N": "2"}) != base
+    assert elab_key(sim, [str(src)], "tb", {"g_N": "1"}) == base
+    assert elab_key(sim, [str(src)], "tb", {"g_N": "2"}) != base
 
 
 def test_ghdl_elab_cache_rerun_when_source_path_vanishes(tmp_path):
     """GHDL work-obj08.cf records absolute source paths. A cache hit must
-    still pass after those paths are gone (same bytes, new directory)."""
+    still pass after those paths are gone (same bytes, new directory).
+
+    ghdl: the cache stores absolute paths in work-obj08.cf, which NVC and Questa do not.
+    """
     if "ghdl" not in available_sims():
         pytest.skip("ghdl is not available")
     srcs = tb_sources("tb_tbf_core")
@@ -593,30 +605,30 @@ def test_install_elab_nvc_copies_vendor_libraries(tmp_path):
     assert (workdir / "fiftyfivenm" / "marker").read_text(encoding="utf-8") == "ffn\n"
 
 
-def test_run_from_subdirectory(tmp_path):
+@pytest.mark.parametrize("sim", sim_params())
+def test_run_from_subdirectory(sim, tmp_path):
     """A stock bench run from a subdirectory still PASSes and stays out of that dir."""
-    if "nvc" not in available_sims():
-        pytest.skip("nvc is not available")
+    _skip_missing(sim)
     caller = tmp_path / "subdir"
     caller.mkdir()
-    proc = _run_tbf_at(caller, ["run", "tb_tbf_core", "--sim", "nvc", "--no-cache"])
+    proc = _run_tbf_at(caller, ["run", "tb_tbf_core", "--sim", sim, "--no-cache"])
     combined = proc.stdout + proc.stderr
     assert proc.returncode == 0, combined
     assert "tbf: PASS tb_tbf_core" in combined, combined
     assert not (caller / "build").exists()
-    default = REPO / "build" / "tbf-run" / "nvc" / "tb_tbf_core" / "tbf_summary.json"
+    default = REPO / "build" / "tbf-run" / sim / "tb_tbf_core" / "tbf_summary.json"
     assert default.is_file(), combined
 
 
-def test_run_from_subdirectory_relative_workdir(tmp_path):
+@pytest.mark.parametrize("sim", sim_params())
+def test_run_from_subdirectory_relative_workdir(sim, tmp_path):
     """--workdir next to the caller is used; output does not land in the repo."""
-    if "nvc" not in available_sims():
-        pytest.skip("nvc is not available")
+    _skip_missing(sim)
     caller = tmp_path / "subdir"
     caller.mkdir()
     proc = _run_tbf_at(
         caller,
-        ["run", "tb_tbf_core", "--sim", "nvc", "--workdir", "out", "--no-cache"],
+        ["run", "tb_tbf_core", "--sim", sim, "--workdir", "out", "--no-cache"],
     )
     combined = proc.stdout + proc.stderr
     assert proc.returncode == 0, combined
@@ -625,24 +637,24 @@ def test_run_from_subdirectory_relative_workdir(tmp_path):
     assert not (REPO / "out" / "tbf_summary.json").exists()
 
 
-def test_no_cache_does_not_leave_stale_elab_key(tmp_path):
+@pytest.mark.parametrize("sim", sim_params())
+def test_no_cache_does_not_leave_stale_elab_key(sim, tmp_path):
     """Fail-before: --no-cache left .elab-key, so the next cached generic run was wrong."""
-    if "nvc" not in available_sims():
-        pytest.skip("nvc is not available")
+    _skip_missing(sim)
     workdir = tmp_path / "wd"
     failed = _run_tbf(
-        ["run", "tb_tbf_core", "--sim", "nvc", "-g", "g_FAIL=1", "--workdir", str(workdir)]
+        ["run", "tb_tbf_core", "--sim", sim, "-g", "g_FAIL=1", "--workdir", str(workdir)]
     )
     assert failed.returncode == 1, failed.stdout + failed.stderr
     assert "tbf: FAIL tb_tbf_core" in failed.stdout
     assert (workdir / ".elab-key").is_file()
     passed = _run_tbf(
-        ["run", "tb_tbf_core", "--sim", "nvc", "--no-cache", "--workdir", str(workdir)]
+        ["run", "tb_tbf_core", "--sim", sim, "--no-cache", "--workdir", str(workdir)]
     )
     assert passed.returncode == 0, passed.stdout + passed.stderr
     assert not (workdir / ".elab-key").exists()
     failed_again = _run_tbf(
-        ["run", "tb_tbf_core", "--sim", "nvc", "-g", "g_FAIL=1", "--workdir", str(workdir)]
+        ["run", "tb_tbf_core", "--sim", sim, "-g", "g_FAIL=1", "--workdir", str(workdir)]
     )
     assert failed_again.returncode == 1, failed_again.stdout + failed_again.stderr
     assert "tbf: FAIL tb_tbf_core" in failed_again.stdout

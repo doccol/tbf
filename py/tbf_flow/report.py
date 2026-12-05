@@ -239,3 +239,169 @@ td, th { border: 1px solid #888; padding: 4px 8px; }
 </body>
 </html>
 """
+
+
+def _summary_rows(summary) -> list[dict]:
+    """Normalize a recorded sim or peer summary into named check rows.
+
+    Accepts a list of checks, an object with ``checks`` / ``flows`` /
+    ``results``, a single ``{name, status}`` object, or a lockstep
+    ``report.as_dict()`` (optionally carrying one of those lists).
+    """
+    if isinstance(summary, list):
+        return [_check_row(item) for item in summary]
+    if not isinstance(summary, dict):
+        raise ValueError("summary must be a list or an object")
+    for key in ("checks", "flows", "results"):
+        rows = summary.get(key)
+        if isinstance(rows, list):
+            return [_check_row(item) for item in rows]
+    if "name" in summary and "status" in summary:
+        return [_check_row(summary)]
+    if "match" in summary and any(
+        key in summary for key in ("beats_ref", "beats_board", "localization", "total_ref")
+    ):
+        row: dict = {
+            "name": "lockstep",
+            "status": "PASS" if summary.get("match") else "FAIL",
+        }
+        if summary.get("beat_t_ns") is not None:
+            row["t_ns"] = int(summary["beat_t_ns"])
+        loc = summary.get("localization")
+        if isinstance(loc, dict) and loc.get("reason"):
+            row["detail"] = str(loc["reason"])
+        return [row]
+    raise ValueError("summary has no checks, flows, or results")
+
+
+def _check_row(item) -> dict:
+    if not isinstance(item, dict):
+        raise ValueError("check row must be an object")
+    name = item.get("name")
+    if not name:
+        raise ValueError("check row missing name")
+    row: dict = {"name": str(name), "status": str(item.get("status") or "").upper()}
+    if item.get("fail_ns") is not None:
+        row["fail_ns"] = int(item["fail_ns"])
+    if item.get("t_ns") is not None:
+        row["t_ns"] = int(item["t_ns"])
+    for key in ("detail", "fail_line"):
+        if item.get(key):
+            row["detail"] = str(item[key])
+            break
+    return row
+
+
+def _row_time(row: dict | None) -> int | None:
+    if not row:
+        return None
+    if row.get("fail_ns") is not None:
+        return int(row["fail_ns"])
+    if row.get("t_ns") is not None:
+        return int(row["t_ns"])
+    return None
+
+
+def _row_reason(row: dict | None) -> str:
+    if not row:
+        return ""
+    return str(row.get("detail") or "")
+
+
+def _classify(sim: dict | None, peer: dict | None) -> str:
+    if sim is None or peer is None:
+        return "mismatch"
+    if sim.get("status") != peer.get("status"):
+        return "mismatch"
+    status = sim.get("status")
+    same_reason = _row_reason(sim) == _row_reason(peer)
+    if status == "FAIL" and not same_reason:
+        return "mismatch"
+    if _row_time(sim) != _row_time(peer):
+        if status == "PASS" or (status == "FAIL" and same_reason):
+            return "timing"
+        return "mismatch"
+    return "match"
+
+
+def _index_rows(rows: list[dict]) -> dict[str, dict]:
+    indexed: dict[str, dict] = {}
+    for row in rows:
+        indexed.setdefault(row["name"], row)
+    return indexed
+
+
+def peer_card(sim, peer) -> dict:
+    """Align a recorded simulation summary with a recorded peer summary.
+
+    Rows are keyed by ``name``. A name present on only one side is
+    ``mismatch``. ``timing`` is both PASS, or both FAIL with the same
+    detail, when ``fail_ns`` / ``t_ns`` differ. The card is the JSON
+    document printed by ``--format json``.
+    """
+    sim_rows = _index_rows(_summary_rows(sim))
+    peer_rows = _index_rows(_summary_rows(peer))
+    names = list(sim_rows)
+    names.extend(name for name in peer_rows if name not in sim_rows)
+    rows = []
+    for name in names:
+        left = sim_rows.get(name)
+        right = peer_rows.get(name)
+        rows.append({
+            "name": name,
+            "result": _classify(left, right),
+            "sim": left,
+            "peer": right,
+        })
+    counts = {kind: sum(1 for row in rows if row["result"] == kind) for kind in ("match", "timing", "mismatch")}
+    return {
+        "rows": rows,
+        "match": counts["match"],
+        "timing": counts["timing"],
+        "mismatch": counts["mismatch"],
+    }
+
+
+def _side_status(row: dict | None) -> str:
+    if row is None:
+        return "missing"
+    return str(row.get("status") or "?")
+
+
+def peer_llm(card: dict) -> str:
+    """Mismatch lines plus a one-line match summary. No mismatch lines when clean."""
+    lines: list[str] = []
+    for row in card.get("rows") or []:
+        if row.get("result") == "mismatch":
+            lines.append(
+                f"mismatch {row.get('name')} sim={_side_status(row.get('sim'))} "
+                f"peer={_side_status(row.get('peer'))}"
+            )
+        elif row.get("result") == "timing":
+            lines.append(
+                f"timing {row.get('name')} sim_t_ns={_row_time(row.get('sim'))} "
+                f"peer_t_ns={_row_time(row.get('peer'))}"
+            )
+    n_match = int(card.get("match") or 0)
+    n_timing = int(card.get("timing") or 0)
+    n_mismatch = int(card.get("mismatch") or 0)
+    if n_mismatch == 0:
+        lines.append(f"PASS match={n_match} timing={n_timing}")
+    elif n_match:
+        lines.append(f"match {n_match}")
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def peer_human(card: dict) -> str:
+    lines: list[str] = []
+    for row in card.get("rows") or []:
+        lines.append(
+            f"{row.get('result')}  {row.get('name')}  "
+            f"sim={_side_status(row.get('sim'))} peer={_side_status(row.get('peer'))}"
+        )
+    lines.append(
+        f"match={int(card.get('match') or 0)} "
+        f"timing={int(card.get('timing') or 0)} "
+        f"mismatch={int(card.get('mismatch') or 0)}"
+    )
+    return "\n".join(lines) + ("\n" if lines else "")

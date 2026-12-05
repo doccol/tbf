@@ -9,8 +9,11 @@
 --   end function;
 --   package fsm_seq is new tbf.tbf_seq_enum_pkg
 --     generic map (t_state => t_my_fsm, state_img => f_fsm_img);
---   fsm_seq.expect_path(r_state, (ST_IDLE, ST_ACTIVE, ST_IDLE),
---                       (0 ns, 100 ns, 0 ns), (1 us, 500 ns, 0 ns), "fsm_flow");
+--   fsm_seq.expect_path(r_state,
+--     fsm_seq.t_state_vec'(ST_IDLE, ST_ACTIVE, ST_IDLE),
+--     fsm_seq.t_time_vec'(0 ns, 100 ns, 0 ns),
+--     fsm_seq.t_time_vec'(1 us, 500 ns, 0 ns), "fsm_flow",
+--     glitch => TBF_GLITCH_STRICT);
 -- Analyse after tbf_seq_pkg, library tbf.
 --------------------------------------------------------------------------------
 library ieee;

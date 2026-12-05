@@ -465,7 +465,7 @@ def _textio_cases() -> list[Case]:
 # Illegal op, the expression printed on LRM AFTER, legal statements, got expr, expected.
 # Integer overflow (integer'high + 1) is not in the pack: Questa 2025.2 wraps it
 # to integer'low at run time with no diagnostic, so it is not portable across the
-# four reference simulators (see docs/CONFORMANCE.md).
+# four reference simulators (see docs/reference/CONFORMANCE.md).
 _TRAPS: list[dict[str, str]] = [
     {
         "name": "idx_var",

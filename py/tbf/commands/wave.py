@@ -18,6 +18,25 @@ _WAVE_REQUEST: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "tbf_wave_request", default=None
 )
 
+# True when ``--format llm`` (or ``--wave-on-fail``) asked for a dump that
+# should be deleted if the run passes. An explicit ``--wave`` / ``--gui`` /
+# ``--triage`` does not set this.
+_WAVE_FAIL_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "tbf_wave_fail_only", default=False
+)
+
+# Set once the run has finished and ``_wave_artifact`` has decided. A
+# fail-only path that is not on disk then resolves to no file, so a passing
+# run does not report the wave it just deleted. Cleared again before the
+# next simulator invocation.
+_WAVE_SETTLED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "tbf_wave_settled", default=False
+)
+
+# Width recorded on ``artifacts.wave_window_ns``. The simulator may write a
+# full dump; this is the focus, centred on ``first_fail_ns`` when known.
+_FAIL_WAVE_WINDOW_NS = 20000
+
 # View around first_fail_ns when a causal_cone is present. Clamped at time 0.
 _GUI_MARGIN_NS = 1000
 
@@ -36,16 +55,7 @@ def _default_wave_name(sim_name: str) -> str:
     return "fail.fst"
 
 
-def wave_path_for(sim_name: str, workdir: str | Path, raw: str | None = None) -> Path | None:
-    """Absolute wave path for an explicit ``--wave`` or ``--gui`` request.
-
-    ``raw`` defaults to the current request. ``None`` means the flags were
-    not passed. ``""`` selects the simulator's default file name.
-    """
-    if raw is None:
-        raw = _WAVE_REQUEST.get()
-    if raw is None:
-        return None
+def _resolve_wave_raw(sim_name: str, workdir: str | Path, raw: str) -> Path:
     root = Path(workdir)
     if raw == "":
         return (root / _default_wave_name(sim_name)).resolve()
@@ -53,6 +63,35 @@ def wave_path_for(sim_name: str, workdir: str | Path, raw: str | None = None) ->
     if not path.is_absolute():
         path = root / path
     return path.resolve()
+
+
+def _active_wave_raw() -> tuple[str | None, bool]:
+    """``(raw, fail_only)``. ``raw`` is ``None`` when nothing asked for a dump."""
+    raw = _WAVE_REQUEST.get()
+    if raw is not None:
+        return raw, False
+    if _WAVE_FAIL_ONLY.get():
+        return "", True
+    return None, False
+
+
+def wave_path_for(sim_name: str, workdir: str | Path, raw: str | None = None) -> Path | None:
+    """Absolute wave path for an explicit ``--wave`` or ``--gui`` request.
+
+    ``raw`` defaults to the current request. ``None`` means the flags were
+    not passed. ``""`` selects the simulator's default file name. A fail-only
+    dump (``--format llm``) uses that default until the run passes and the
+    file is removed; after that this returns ``None``.
+    """
+    fail_only = False
+    if raw is None:
+        raw, fail_only = _active_wave_raw()
+    if raw is None:
+        return None
+    path = _resolve_wave_raw(sim_name, workdir, raw)
+    if fail_only and _WAVE_SETTLED.get() and not path.is_file():
+        return None
+    return path
 
 
 def _wave_arg(sim_name: str, workdir: str | Path | None) -> str | None:
@@ -63,13 +102,27 @@ def _wave_arg(sim_name: str, workdir: str | Path | None) -> str | None:
 
 
 def _arm_wave_request(args: argparse.Namespace) -> contextvars.Token[str | None] | None:
+    """Arm a dump for ``--wave``, ``--gui``, ``--triage``, or a failing llm run.
+
+    ``--format llm`` keeps a waveform only when the run fails. ``--wave`` still
+    keeps one after a pass. ``--no-wave-on-fail`` turns the llm default off.
+    ``--wave-on-fail`` turns that default on for other formats. Returns the
+    context token only for an explicit path request.
+    """
+    _WAVE_FAIL_ONLY.set(False)
+    _WAVE_SETTLED.set(False)
     raw = getattr(args, "wave", None)
     gui = bool(getattr(args, "gui", False)) or bool(getattr(args, "triage", False))
-    if raw is None and not gui:
+    if raw is not None or gui:
+        if raw is None:
+            raw = ""
+        return _WAVE_REQUEST.set(raw)
+    if getattr(args, "no_wave_on_fail", False):
         return None
-    if raw is None:
-        raw = ""
-    return _WAVE_REQUEST.set(raw)
+    fmt = getattr(args, "format", "human") or "human"
+    if fmt == "llm" or getattr(args, "wave_on_fail", False):
+        _WAVE_FAIL_ONLY.set(True)
+    return None
 
 
 def _questa_tcl_path(path: str) -> str:
@@ -135,6 +188,7 @@ def _inject_wave_flags(sim_name: str, argv: list[str], wave: str) -> list[str]:
 
 
 def _prepare_wave_dir(sim_name: str, workdir: Path) -> None:
+    _WAVE_SETTLED.set(False)
     path = wave_path_for(sim_name, workdir)
     if path is not None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -335,14 +389,149 @@ def _maybe_open_gui(args: argparse.Namespace, workdir: Path, sim_name: str) -> N
         print(f"tbf: gui: {exc}", file=sys.stderr)
 
 
+def _summary_dict_passed(data: object) -> bool:
+    """True when a summary object is a completed run with no failures."""
+    if not isinstance(data, dict):
+        return False
+    if data.get("error"):
+        return False
+    totals = data.get("totals")
+    if not isinstance(totals, dict):
+        return False
+    try:
+        if int(totals.get("failures") or 0) > 0:
+            return False
+    except (TypeError, ValueError):
+        return False
+    failures = data.get("failures")
+    if isinstance(failures, list) and failures:
+        return False
+    return True
+
+
+def _workdir_passed(workdir: Path) -> bool:
+    path = Path(workdir) / "tbf_summary.json"
+    if not path.is_file():
+        return False
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return _summary_dict_passed(loaded)
+
+
+def _delete_wave(path: Path | None) -> None:
+    if path is None or not path.is_file():
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _event_ns(value: object) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    token = []
+    for ch in text:
+        if ch.isdigit() or (ch == "-" and not token):
+            token.append(ch)
+        elif token:
+            break
+    if not token or token == ["-"]:
+        return None
+    try:
+        return int("".join(token))
+    except ValueError:
+        return None
+
+
+def clip_events_for_fail(
+    workdir: str | Path,
+    first_fail_ns: object,
+    *,
+    limit: int = 5,
+    window_ns: int = _FAIL_WAVE_WINDOW_NS,
+) -> list[dict]:
+    """Up to ``limit`` ``tbf_events.jsonl`` rows near ``first_fail_ns``.
+
+    Each row is ``{"t_ns", "src", "kind"}``. The window is ``window_ns`` wide
+    and centred on the failure. When that time is missing, the last rows are
+    kept. A missing or oversized log yields an empty list.
+    """
+    focus = _event_ns(first_fail_ns)
+    if focus is None:
+        focus = -1
+    path = Path(workdir) / "tbf_events.jsonl"
+    try:
+        if not path.is_file() or path.stat().st_size > 2_000_000:
+            return []
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    parsed: list[dict] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        t_ns = _event_ns(obj.get("t_ns"))
+        if t_ns is None:
+            continue
+        parsed.append({"t_ns": t_ns, "src": obj.get("src"), "kind": obj.get("kind")})
+    if not parsed:
+        return []
+    if focus < 0:
+        return parsed[-limit:]
+    half = max(0, int(window_ns) // 2)
+    lo, hi = max(0, focus - half), focus + half
+    windowed = [item for item in parsed if lo <= item["t_ns"] <= hi]
+    pool = windowed or parsed
+    pool.sort(key=lambda item: (abs(item["t_ns"] - focus), item["t_ns"]))
+    chosen = pool[:limit]
+    chosen.sort(key=lambda item: item["t_ns"])
+    return chosen
+
+
+def attach_fail_events(data: dict, workdir: Path) -> None:
+    """Store a clipped ``evt`` list on a failing summary. A pass is left alone."""
+    if _summary_dict_passed(data):
+        return
+    evt = clip_events_for_fail(workdir, data.get("first_fail_ns"))
+    if evt:
+        data["evt"] = evt
+
+
 def _wave_artifact(sim_name: str, workdir: Path) -> tuple[str | None, int | None]:
+    _WAVE_SETTLED.set(True)
+    fail_only = _WAVE_FAIL_ONLY.get() and _WAVE_REQUEST.get() is None
+    passed = _workdir_passed(workdir)
     requested = wave_path_for(sim_name, workdir)
+    if fail_only:
+        if passed:
+            _delete_wave(requested)
+            return None, None
+        if requested is not None and requested.is_file() and requested.stat().st_size > 0:
+            return str(requested), _FAIL_WAVE_WINDOW_NS
+        return None, None
     if requested is not None:
-        window = 20000 if sim_name == "fork" else None
+        window = _FAIL_WAVE_WINDOW_NS if (sim_name == "fork" or not passed) else None
         return str(requested), window
     if sim_name != "fork":
         return None, None
     wave = workdir / "fail.fst"
     if not wave.is_file():
         return None, None
-    return str(wave.resolve()), 20000
+    return str(wave.resolve()), _FAIL_WAVE_WINDOW_NS

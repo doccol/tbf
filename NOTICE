@@ -1,14 +1,18 @@
 tbf
 Copyright 2026 Douglas Colling
 
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
+This product is licensed under the Apache License, Version 2.0, or the MIT
+license, at your option. See LICENSE, LICENSE-APACHE, and LICENSE-MIT.
 
-    http://www.apache.org/licenses/LICENSE-2.0
+Third-party names
+-----------------
+VUnit, OSVVM, UVVM, NVC, GHDL, Questa, IEEE, and VHDL are names or trademarks
+of their respective owners. tbf is an independent implementation and is not
+affiliated with, endorsed by, or derived from those projects or
+organizations.
 
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
+The optional `adapters/tbf_osvvm_pkg.vhd` bridge references OSVVM packages
+(Apache-2.0) when an OSVVM tree is already on the search path; no OSVVM
+source is distributed in this repository. The VUnit-compatible shim under
+`adapters/vunit_compat/` is original tbf code and does not copy VUnit
+sources.

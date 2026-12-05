@@ -41,7 +41,8 @@ def format_repro(tbf_args: list[str], *, pythonpath: str | None = None, windows:
 
     POSIX: ``[TBF_PROJECT_ROOT=..] PYTHONPATH=<py> python3 -m tbf ...`` (sh).
     Windows: cmd.exe syntax, ``set "PYTHONPATH=<py>" && "<sys.executable>" -m tbf ...``,
-    because ``VAR=value cmd`` and ``python3`` do not work there.
+    because ``VAR=value cmd`` and ``python3`` do not work there. An interpreter
+    named ``python3`` is replaced with the Windows ``py`` launcher.
     ``TBF_PROJECT_ROOT`` is carried over when set in the environment.
     """
     import os
@@ -58,7 +59,11 @@ def format_repro(tbf_args: list[str], *, pythonpath: str | None = None, windows:
     if pythonpath:
         env.append(("PYTHONPATH", pythonpath))
     if windows:
-        exe = sys.executable or "python"
+        # ``python3`` is not a Windows launcher. A Linux interpreter path
+        # (this host's ``sys.executable``) must not be pasted into a cmd line.
+        exe = sys.executable or "py"
+        if Path(exe).name.lower() in {"python3", "python3.exe"}:
+            exe = "py"
         tail = subprocess.list2cmdline([exe, "-m", "tbf", *tbf_args])
         pre = "".join(f'set "{k}={v}" && ' for k, v in env)
         return pre + tail

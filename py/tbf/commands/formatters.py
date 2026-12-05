@@ -62,13 +62,38 @@ def _diag_lines(data: dict) -> list[str]:
     return lines
 
 
+def _protocol_evt_lines(data: dict) -> list[str]:
+    """Up to five ``evt:`` lines from ``evt`` or ``events`` (``t_ns``, ``src``, ``kind``)."""
+    raw = data.get("evt")
+    if not isinstance(raw, list):
+        raw = data.get("events")
+    if not isinstance(raw, list):
+        return []
+    lines: list[str] = []
+    for item in raw:
+        if len(lines) >= 5:
+            break
+        if not isinstance(item, dict):
+            continue
+        src = _clip(item.get("src") or "")
+        kind = _clip(item.get("kind") or "")
+        bits = [f"evt: {item.get('t_ns')}ns"]
+        if src:
+            bits.append(src)
+        if kind:
+            bits.append(kind)
+        lines.append(" ".join(bits))
+    return lines
+
+
 def format_llm(data: dict, tb: str) -> str:
     """One PASS line, or a FAIL block of 8 to 15 lines.
 
     A cone, a tripped x_guard, or a counterfactual block adds a short section
     and skips the padding lines. With any of those present the block may use
     18 lines. A PASS with none of them stays one line. An empty counterfactual
-    section adds no lines.
+    section adds no lines. A failing summary may add ``wave:`` and up to five
+    ``evt:`` lines; ``repro:`` and ``summary:`` stay inside the cap.
     """
     totals = data.get("totals")
     sim = data.get("sim") or ""
@@ -93,12 +118,10 @@ def format_llm(data: dict, tb: str) -> str:
         if not diag:
             return head + "\n"
         return "\n".join([head, *diag]) + "\n"
-    lines = [
-        (
-            f"FAIL {tb} sim={sim} failures={_int_field(totals, 'failures') or len(failures)} "
-            f"checks={_int_field(totals, 'checks')}"
-        )
-    ]
+    header = (
+        f"FAIL {tb} sim={sim} failures={_int_field(totals, 'failures') or len(failures)} "
+        f"checks={_int_field(totals, 'checks')}"
+    )
     shown = [_failure_line(item) for item in failures[:3] if isinstance(item, dict)]
     if not shown:
         cd = data.get("compile_diagnostics")
@@ -116,8 +139,7 @@ def format_llm(data: dict, tb: str) -> str:
                 if hints:
                     entry += f" [hint: {hints[0]}]"
                 shown.append(_clip(entry, 240))
-    lines.extend(shown or ["- (none)"])
-    lines.append("recent:")
+    fail_rows = shown or ["- (none)"]
     events = data.get("recent_events") if isinstance(data.get("recent_events"), list) else []
     recent: list[str] = []
     for item in events[-5:]:
@@ -126,20 +148,41 @@ def format_llm(data: dict, tb: str) -> str:
         recent.append(
             f"  {item.get('t_ns')}ns {_clip(item.get('test') or '')} {_clip(item.get('msg') or '')}"
         )
-    lines.extend(recent or ["  (none)"])
-    lines.extend(diag)
-    lines.append(f"repro: {_clip(data.get('repro_cmd') or '')}")
+    recent_body = recent or ["  (none)"]
+    evt_rows = _protocol_evt_lines(data)
     artifacts = data.get("artifacts") if isinstance(data.get("artifacts"), dict) else {}
     wave = artifacts.get("wave_file")
-    if wave:
-        lines.append(f"wave: {wave}")
+    wave_line = f"wave: {wave}" if wave else None
     compile_log = artifacts.get("compile_log")
-    if compile_log:
-        lines.append(f"compile_log: {compile_log}")
+    compile_line = f"compile_log: {compile_log}" if compile_log else None
     summary = artifacts.get("workdir")
     summary_path = str(Path(summary) / "tbf_summary.json") if summary else "tbf_summary.json"
-    lines.append(f"summary: {summary_path}")
+    repro_line = f"repro: {_clip(data.get('repro_cmd') or '')}"
+    summary_line = f"summary: {summary_path}"
     cap = 18 if diag else 15
+
+    def pack(n_fail: int, n_recent: int, n_evt: int, with_compile: bool, pad: list[str]) -> list[str]:
+        body = [header]
+        body.extend(fail_rows[: max(n_fail, 0)])
+        body.append("recent:")
+        body.extend(recent_body[: max(n_recent, 0)])
+        body.extend(evt_rows[: max(n_evt, 0)])
+        body.extend(diag)
+        body.append(repro_line)
+        if wave_line:
+            body.append(wave_line)
+        if with_compile and compile_line:
+            body.append(compile_line)
+        body.append(summary_line)
+        body.extend(pad)
+        return body
+
+    n_fail = len(fail_rows)
+    n_recent = len(recent_body)
+    n_evt = len(evt_rows)
+    with_compile = True
+    pad: list[str] = []
+    lines = pack(n_fail, n_recent, n_evt, with_compile, pad)
     if not diag:
         padding: list[str] = []
         if "seed" in data:
@@ -152,8 +195,31 @@ def format_llm(data: dict, tb: str) -> str:
         for extra in padding:
             if len(lines) >= 8:
                 break
-            lines.append(extra)
-    return "\n".join(lines[:cap]) + "\n"
+            pad.append(extra)
+            lines = pack(n_fail, n_recent, n_evt, with_compile, pad)
+            if len(lines) > cap:
+                pad.pop()
+                lines = pack(n_fail, n_recent, n_evt, with_compile, pad)
+                break
+    while len(lines) > cap:
+        if pad:
+            pad.pop()
+        elif with_compile and compile_line:
+            with_compile = False
+        elif recent and n_recent > 0:
+            n_recent -= 1
+        elif n_fail > 1:
+            n_fail -= 1
+        elif n_evt > 1:
+            n_evt -= 1
+        elif n_evt > 0:
+            n_evt -= 1
+        elif n_recent > 0:
+            n_recent -= 1
+        else:
+            break
+        lines = pack(n_fail, n_recent, n_evt, with_compile, pad)
+    return "\n".join(lines) + "\n"
 
 
 def _verdict(tb: str, sim: str, wall_ms: int, cache: str, status: str) -> None:

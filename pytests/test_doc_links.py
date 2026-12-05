@@ -18,7 +18,7 @@ LINK_RE = re.compile(r"(?<!!)\[[^\[\]]+\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 
 def _files() -> list[Path]:
     found = [p for p in SCAN if p.is_file()]
-    found.extend(sorted(DOCS.glob("*.md")))
+    found.extend(sorted(DOCS.rglob("*.md")))
     return found
 
 
@@ -91,25 +91,42 @@ def test_relative_doc_links_resolve() -> None:
     assert problems == [], "\n".join(problems)
 
 
-def test_every_tbf_doc_is_linked_from_readme() -> None:
-    # Every doc must be reachable from README.md, either directly or via the
-    # docs/INDEX.md map that README links to.
-    readme = (tbf_lib_dir() / "README.md").read_text(encoding="utf-8")
-    index_path = DOCS / "INDEX.md"
-    assert "INDEX.md" in readme, "README.md must link docs/INDEX.md"
-    text = readme + "\n" + index_path.read_text(encoding="utf-8")
-    linked = {"INDEX.md"}
+def _linked_docs(text: str, base: Path) -> set[str]:
+    found: set[str] = set()
     for raw in _links(text):
         target = raw.split("#", 1)[0]
-        if target.endswith(".md"):
-            linked.add(Path(target).name)
-    missing = sorted(p.name for p in DOCS.glob("*.md") if p.name not in linked)
-    assert missing == [], "README.md/INDEX.md do not link: " + ", ".join(missing)
+        if not target.endswith(".md"):
+            continue
+        dest = (base / target).resolve()
+        try:
+            found.add(dest.relative_to(DOCS.resolve()).as_posix())
+        except ValueError:
+            continue
+    return found
+
+
+def test_every_tbf_doc_is_linked_from_readme() -> None:
+    # Every doc must be reachable from the repo README via docs/README.md.
+    # The scan is recursive, so a nested README is a separate document.
+    root = tbf_lib_dir() / "README.md"
+    readme = root.read_text(encoding="utf-8")
+    index_path = DOCS / "README.md"
+    assert index_path.is_file(), "docs/README.md must exist so GitHub shows it for docs/"
+    assert "docs/README.md" in readme, "README.md must link docs/README.md"
+    linked = _linked_docs(readme, root.parent)
+    linked |= _linked_docs(index_path.read_text(encoding="utf-8"), index_path.parent)
+    linked.add("README.md")
+    missing = sorted(
+        p.relative_to(DOCS).as_posix()
+        for p in DOCS.rglob("*.md")
+        if p.relative_to(DOCS).as_posix() not in linked
+    )
+    assert missing == [], "README.md/docs/README.md do not link: " + ", ".join(missing)
 
 
 def test_tbf_abi_md_matches_landed_fork():
     """TBF_ABI.md must describe 67023c9dc caps and Windows named events, not the F1 stubs."""
-    text = (DOCS / "TBF_ABI.md").read_text(encoding="utf-8")
+    text = (DOCS / "reference" / "TBF_ABI.md").read_text(encoding="utf-8")
     lower = text.lower()
     assert "0x1ef" in lower
     assert "0x1e7" in lower

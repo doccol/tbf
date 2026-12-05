@@ -149,7 +149,7 @@ class NetlistReport:
 
 
 def find_ghdl() -> str | None:
-    """Return a GHDL binary path, honouring ``$GHDL`` and the box install."""
+    """Return a GHDL binary path, honouring ``$GHDL`` and ``~/.local/bin/ghdl``."""
     env = os.environ.get("GHDL")
     if env:
         path = Path(env)

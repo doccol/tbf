@@ -1,6 +1,6 @@
 --------------------------------------------------------------------------------
 -- tbf_rand_pkg.vhd  (feasibility probe, not part of the tbf core)
--- Constrained-random for plain VHDL-2008, no OSVVM.
+-- Constrained-random for plain VHDL-2008.
 --   t_tbf_rand  : combined Lehmer PRNG (bit-exact on every simulator), unbiased
 --                 ranges, weights, exclusions, chance, normal, exponential
 --   t_tbf_randc : cyclic random (each value once per cycle, random order)

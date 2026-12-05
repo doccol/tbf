@@ -1,10 +1,7 @@
-"""Timing harness smoke and the VUnit twin of tb_tbf_rerun_suite.
+"""Timing harness smoke for tb_tbf_rerun_suite.
 
-Name lists are compared by parsing the two VHDL sources. That check does not
-need a simulator or VUnit. ``tbf run --list-tests`` runs when a simulator is
-present. VUnit ``--list``, ``--verify-names``, and a two-test run are skipped
-when ``vunit_hdl`` cannot be imported (``from vunit import VUnit``). The timing
-smoke is skipped when neither NVC nor GHDL is present.
+``tbf run --list-tests`` runs when a simulator is present. The timing smoke is
+skipped when neither NVC nor GHDL is present.
 
 The smoke calls ``scripts/bench_rerun.py --limit <sim> --limit case_01,token``.
 A full 65-name timing run is not this pytest. Run it, when wanted, as:
@@ -16,7 +13,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -27,19 +23,8 @@ from _tbf_cli_util import have, run_tbf, sim_home
 
 ROOT = Path(__file__).resolve().parents[1]
 TBF_SUITE = ROOT / "examples" / "tb_tbf_rerun_suite.vhd"
-VUNIT_SUITE = ROOT / "adapters" / "examples" / "tb_vunit_rerun_suite.vhd"
-VUNIT_RUN = ROOT / "adapters" / "examples" / "run_rerun_suite.py"
 BENCH = ROOT / "scripts" / "bench_rerun.py"
 EXPECTED = [f"case_{i:02d}" for i in range(1, 65)] + ["token"]
-_RUN_RE = re.compile(r'(?:\s|\()run\s*\(\s*"([^"]+)"\s*\)', re.IGNORECASE)
-
-
-def _vunit_skip_reason() -> str | None:
-    try:
-        from vunit import VUnit  # noqa: F401
-    except ImportError as exc:
-        return f"vunit_hdl is not importable ({exc})"
-    return None
 
 
 def _first_sim() -> str | None:
@@ -47,21 +32,6 @@ def _first_sim() -> str | None:
         if have(name):
             return name
     return None
-
-
-def _tbf_names(text: str) -> list[str]:
-    loop = re.search(r"for\s+\w+\s+in\s+(\d+)\s+to\s+(\d+)\s+loop\b", text)
-    if loop is None or "tbf_run(f_case_name(" not in text:
-        return []
-    start, stop = int(loop.group(1)), int(loop.group(2))
-    names = [f"case_{i:02d}" for i in range(start, stop + 1)]
-    names.extend(re.findall(r'tbf_run\(\s*"([^"]+)"\s*\)', text))
-    return names
-
-
-def _vunit_names(text: str) -> list[str]:
-    stripped = re.sub(r"--.*?$", "", text, flags=re.MULTILINE)
-    return _RUN_RE.findall(stripped)
 
 
 def _run_py(script: Path, args: list[str], cwd: Path, env: dict | None = None) -> subprocess.CompletedProcess[str]:
@@ -79,25 +49,6 @@ def _run_py(script: Path, args: list[str], cwd: Path, env: dict | None = None) -
         capture_output=True,
         check=False,
     )
-
-
-def test_source_name_lists_match() -> None:
-    tbf_text = TBF_SUITE.read_text(encoding="utf-8")
-    vunit_text = VUNIT_SUITE.read_text(encoding="utf-8")
-    assert "library tbf" not in vunit_text.lower()
-    assert "use tbf." not in vunit_text
-    assert "constant c_RERUN_TOKEN : integer := 1;" in vunit_text
-    assert "vunit_lib.vunit_context" in vunit_text
-    assert _tbf_names(tbf_text) == EXPECTED
-    assert _vunit_names(vunit_text) == EXPECTED
-
-
-def test_runner_calls_builtins_only() -> None:
-    text = VUNIT_RUN.read_text(encoding="utf-8")
-    assert "add_vhdl_builtins" in text
-    assert re.search(r"\badd_osvvm\s*\(", text) is None
-    assert re.search(r"\badd_verification_components\s*\(", text) is None
-    assert "from vunit import VUnit" in text
 
 
 def test_parse_limit_keeps_token_and_one_sim() -> None:
@@ -135,56 +86,6 @@ def test_list_tests_matches_source_names(tmp_path: Path) -> None:
         assert listed.returncode == 0, blob
         names = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
         assert names == EXPECTED, blob
-
-
-def test_vunit_verify_names(tmp_path: Path) -> None:
-    reason = _vunit_skip_reason()
-    if reason:
-        pytest.skip(reason)
-    proc = _run_py(
-        VUNIT_RUN,
-        ["--verify-names", "--output-path", str(tmp_path / "vu")],
-        tmp_path,
-    )
-    blob = proc.stdout + proc.stderr
-    assert proc.returncode == 0, blob
-    names = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-    assert names == EXPECTED, blob
-
-
-def test_vunit_list(tmp_path: Path) -> None:
-    reason = _vunit_skip_reason()
-    if reason:
-        pytest.skip(reason)
-    proc = _run_py(
-        VUNIT_RUN,
-        ["--list", "--output-path", str(tmp_path / "vu")],
-        tmp_path,
-    )
-    blob = proc.stdout + proc.stderr
-    assert proc.returncode == 0, blob
-    plain = re.sub(r"\x1b\[[0-9;]*m", "", blob)
-    for name in EXPECTED:
-        assert name in plain, plain
-    assert "Listed 65 tests" in plain, plain
-
-
-def test_vunit_run_smoke(tmp_path: Path) -> None:
-    reason = _vunit_skip_reason()
-    if reason:
-        pytest.skip(reason)
-    sim = _first_sim()
-    if sim is None:
-        pytest.skip("no simulator is present")
-    proc = _run_py(
-        VUNIT_RUN,
-        ["--output-path", str(tmp_path / "vu"), "*.case_01", "*.token"],
-        tmp_path,
-        env={"VUNIT_SIMULATOR": sim},
-    )
-    plain = re.sub(r"\x1b\[[0-9;]*m", "", proc.stdout + proc.stderr)
-    assert proc.returncode == 0, plain
-    assert "case_01" in plain and "token" in plain, plain
 
 
 def test_bench_smoke_writes_token_ran(tmp_path: Path) -> None:

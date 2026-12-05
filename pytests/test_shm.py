@@ -265,7 +265,7 @@ def test_reset_default_hal_shm_clears_exhausted_arena():
 
 @pytest.mark.skipif(not have("fork"), reason="fork NVC is not available")
 def test_stale_default_hal_shm_does_not_nospace_on_blob_put(tmp_path: Path) -> None:
-    """Regression for the official 4d72f66 box gate: leftover /tbf_hal
+    """Regression for the official 4d72f66 Linux gate: leftover /tbf_hal
     with 8 bytes free made tb_tbf_blob and de10_eth oversize_dropped fail
     with tbf_blob_put HAL status -6. tbf run --sim fork must reset the
     default mapping before the simulator attaches.

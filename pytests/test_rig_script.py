@@ -16,8 +16,9 @@ REPO = repo_root()
 EX = tbf_lib_dir() / "examples"
 RUN = tbf_lib_dir() / "run.sh"
 
-FLOW_RE = re.compile(r"^TBF FLOW (\S+) RESULT=(\S+) fails=(\d+) t_start_ns=(\d+) t_end_ns=(\d+)$", re.M)
-EVT_RE = re.compile(r"^TBF EVT t_ns=(\d+) src=(\S+) kind=(\S+) val=(-?\d+)$", re.M)
+# Questa prefixes each transcript line with "# "; GHDL, NVC, and fork do not.
+FLOW_RE = re.compile(r"^(?:# )?TBF FLOW (\S+) RESULT=(\S+) fails=(\d+) t_start_ns=(\d+) t_end_ns=(\d+)$", re.M)
+EVT_RE = re.compile(r"^(?:# )?TBF EVT t_ns=(\d+) src=(\S+) kind=(\S+) val=(-?\d+)$", re.M)
 FAIL_RE = re.compile(r"TBF FAIL")
 
 
@@ -99,7 +100,7 @@ def test_leak_fails_warm_passes_alone(sim: str, tmp_path: Path):
     assert "TBF FLOW after " in otext and "RESULT=PASS" in otext
 
 
-@pytest.mark.parametrize("sim", ["nvc", "ghdl"])
+@pytest.mark.parametrize("sim", ["nvc", "ghdl", "questa"])
 def test_if_pass_capture_fails_when_file_cannot_be_written(sim: str, tmp_path: Path):
     """Inside if pass|fail, a failed capture open must tbf_fail like the top-level command."""
     if not have(sim):
@@ -124,7 +125,7 @@ def test_if_pass_capture_fails_when_file_cannot_be_written(sim: str, tmp_path: P
     assert "cannot write capture file" in text, text
 
 
-@pytest.mark.parametrize("sim", ["nvc", "ghdl"])
+@pytest.mark.parametrize("sim", ["nvc", "ghdl", "questa"])
 def test_if_pass_py_hook_requires_a_name(sim: str, tmp_path: Path):
     """Inside if pass|fail, py_hook without a name must tbf_fail like the top-level command."""
     if not have(sim):

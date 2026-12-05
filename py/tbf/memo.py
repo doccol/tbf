@@ -14,6 +14,10 @@ If an input cannot be keyed safely, MemoUncertain is raised and the caller
 reruns the bench with no memo hit. Corrupt store files are ignored. The
 store never deletes a primary-key file; it only rewrites that key's list.
 
+When ``static_inputs`` is given a test name, each bench source that calls
+``tbf_run`` is hashed as that name's slice (``per_test_digest``) instead of
+the whole file. Other closure files stay whole-file hashes.
+
 Compare with validate_pyrec before trusting a hit. Function bodies are
 hashed individually; module and class structure is a skeleton hash, in
 the same spirit as pytest-testmon. Any doubt is a miss.
@@ -765,6 +769,441 @@ def _sorted_dict(d: dict) -> dict:
     return {k: d[k] for k in sorted(d)}
 
 
+_SLICE_LOCK = threading.Lock()
+_END_NONSUB = frozenset({
+    "if", "case", "loop", "generate", "block", "record", "protected",
+    "component", "configuration", "entity", "architecture", "package",
+    "units", "process",
+})
+
+
+def _code_has_tbf_run(text: str) -> bool:
+    cleaned, _lits = _strip_vhdl(text.lower())
+    return re.search(r"\btbf_run\s*\(", cleaned) is not None
+
+
+def _vhdl_tokens(text: str) -> list:
+    """Code tokens ``(kind, value, start, end)`` with end exclusive.
+
+    Comments and string or character literals are skipped. A backslash in
+    code is an extended identifier and raises MemoUncertain.
+    """
+    tokens = []
+    i = 0
+    n = len(text)
+    lower = text.lower()
+    while i < n:
+        c = text[i]
+        if c == "-" and i + 1 < n and text[i + 1] == "-":
+            nl = text.find("\n", i)
+            i = n if nl < 0 else nl + 1
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        if c == '"':
+            i += 1
+            while i < n and text[i] != "\n":
+                if text[i] == '"':
+                    if i + 1 < n and text[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == "'" and (i == 0 or text[i - 1] not in _CHAR_BAD_PREV):
+            if i + 2 < n and text[i + 2] == "'" and text[i + 1] != "\n":
+                i += 3
+                continue
+        if c == "\\":
+            raise MemoUncertain("extended identifier")
+        if c.isalpha() or c == "_":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            tokens.append(("id", lower[i:j], i, j))
+            i = j
+            continue
+        if c.isdigit():
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in "._#"):
+                j += 1
+            i = j
+            continue
+        if c == "(":
+            tokens.append(("lp", "(", i, i + 1))
+        elif c == ")":
+            tokens.append(("rp", ")", i, i + 1))
+        elif c == ";":
+            tokens.append(("semi", ";", i, i + 1))
+        i += 1
+    return tokens
+
+
+def _string_literal(arg: str) -> str | None:
+    """The single VHDL string in ``arg``, lowercased, or None."""
+    s = arg.strip()
+    if len(s) < 2 or s[0] != '"' or s[-1] != '"' or "\n" in s:
+        return None
+    body = s[1:-1]
+    if '"' in body.replace('""', ""):
+        return None
+    return body.replace('""', '"').lower()
+
+
+def _header_split(tokens, i):
+    """``(name, index, 'is'|'semi')`` for a subprogram header starting at ``i``."""
+    n = len(tokens)
+    j = i
+    if tokens[j][1] == "impure":
+        j += 1
+    if j >= n or tokens[j][1] not in ("function", "procedure"):
+        raise MemoUncertain("unparsable subprogram")
+    j += 1
+    if j >= n or tokens[j][0] != "id":
+        raise MemoUncertain("unparsable subprogram")
+    name = tokens[j][1]
+    j += 1
+    paren = 0
+    while j < n:
+        kind, val, _a, _b = tokens[j]
+        if kind == "lp":
+            paren += 1
+        elif kind == "rp":
+            paren = max(0, paren - 1)
+        elif paren == 0 and (val == "is" or kind == "semi"):
+            return name, j, ("is" if val == "is" else "semi")
+        j += 1
+    raise MemoUncertain("unparsable subprogram")
+
+
+def _skip_end_tail(tokens, p):
+    """Move past an optional label and the semicolon after an ``end`` form."""
+    n = len(tokens)
+    if p < n and tokens[p][0] == "id" and p + 1 < n and tokens[p + 1][0] == "semi":
+        return p + 2
+    if p < n and tokens[p][0] == "semi":
+        return p + 1
+    return p
+
+
+def _consume_subprogram(tokens, i):
+    """A top-level subprogram body span, or None for a prototype.
+
+    Returns ``(span_or_none, index_after)``.
+    """
+    start = tokens[i][2]
+    name, j, kind = _header_split(tokens, i)
+    if kind == "semi":
+        return None, j + 1
+    stack = [name]
+    p = j + 1
+    n = len(tokens)
+    while p < n:
+        val = tokens[p][1]
+        if val == "function" and p > 0 and tokens[p - 1][1] == "impure":
+            p += 1
+            continue
+        if val == "impure" or val in ("function", "procedure"):
+            _nname, nj, nkind = _header_split(tokens, p)
+            if nkind == "is":
+                stack.append(_nname)
+            p = nj + 1
+            continue
+        if val == "end":
+            nxt = tokens[p + 1][1] if p + 1 < n else ""
+            nkind = tokens[p + 1][0] if p + 1 < n else ""
+            if nxt in _END_NONSUB:
+                p = _skip_end_tail(tokens, p + 2)
+                continue
+            if nxt in ("function", "procedure"):
+                stack.pop()
+                p = _skip_end_tail(tokens, p + 2)
+                if not stack:
+                    return {"name": name, "start": start, "end": tokens[p - 1][3]}, p
+                continue
+            if nkind == "semi":
+                stack.pop()
+                p += 2
+                if not stack:
+                    return {"name": name, "start": start, "end": tokens[p - 1][3]}, p
+                continue
+            if nxt == stack[-1]:
+                stack.pop()
+                p = _skip_end_tail(tokens, p + 2)
+                if not stack:
+                    return {"name": name, "start": start, "end": tokens[p - 1][3]}, p
+                continue
+            p += 1
+            continue
+        p += 1
+    raise MemoUncertain("unparsable subprogram")
+
+
+def _consume_constant(tokens, i):
+    n = len(tokens)
+    if i + 1 >= n or tokens[i + 1][0] != "id":
+        raise MemoUncertain("unparsable constant")
+    name = tokens[i + 1][1]
+    paren = 0
+    j = i + 1
+    while j < n:
+        kind = tokens[j][0]
+        if kind == "lp":
+            paren += 1
+        elif kind == "rp":
+            paren = max(0, paren - 1)
+        elif kind == "semi" and paren == 0:
+            return {"name": name, "start": tokens[i][2], "end": tokens[j][3]}, j + 1
+        j += 1
+    raise MemoUncertain("unparsable constant")
+
+
+def _is_tbf_run_if(tokens, p) -> bool:
+    if tokens[p][1] != "if":
+        return False
+    if p > 0 and tokens[p - 1][1] == "end":
+        return False
+    return (
+        p + 2 < len(tokens)
+        and tokens[p + 1][1] == "tbf_run"
+        and tokens[p + 2][0] == "lp"
+    )
+
+
+def _parse_tbf_region(tokens, text, i):
+    """One ``if tbf_run(...) then ... end if`` region. Returns ``(region, index_after)``."""
+    n = len(tokens)
+    start = tokens[i][2]
+    depth = 0
+    j = i + 2
+    while j < n:
+        if tokens[j][0] == "lp":
+            depth += 1
+        elif tokens[j][0] == "rp":
+            depth -= 1
+            if depth == 0:
+                break
+        j += 1
+    else:
+        raise MemoUncertain("unparsable tbf_run")
+    arg = text[tokens[i + 2][3]:tokens[j][2]]
+    name = _string_literal(arg)
+    if name == "":
+        raise MemoUncertain("empty tbf_run name")
+    k = j + 1
+    if k >= n or tokens[k][1] != "then":
+        raise MemoUncertain("tbf_run is not a plain if-condition")
+    depth_if = 1
+    p = k + 1
+    while p < n:
+        if tokens[p][1] == "end" and p + 1 < n and tokens[p + 1][1] == "if":
+            depth_if -= 1
+            end_tok = p + 1
+            p += 2
+            if depth_if == 0:
+                if p < n and tokens[p][0] == "semi":
+                    end_pos = tokens[p][3]
+                    p += 1
+                elif (
+                    p < n
+                    and tokens[p][0] == "id"
+                    and p + 1 < n
+                    and tokens[p + 1][0] == "semi"
+                ):
+                    end_pos = tokens[p + 1][3]
+                    p += 2
+                else:
+                    end_pos = tokens[end_tok][3]
+                return {"name": name, "start": start, "end": end_pos}, p
+            continue
+        if tokens[p][1] == "if" and not (p > 0 and tokens[p - 1][1] == "end"):
+            depth_if += 1
+        p += 1
+    raise MemoUncertain("unparsable tbf_run region")
+
+
+def _mentioned(tokens, name, start, end) -> bool:
+    for kind, val, a, b in tokens:
+        if kind == "id" and val == name and start <= a and b <= end:
+            return True
+    return False
+
+
+def _mentioned_outside(tokens, name, spans) -> bool:
+    for kind, val, a, _b in tokens:
+        if kind != "id" or val != name:
+            continue
+        if any(s0 <= a < s1 for s0, s1 in spans):
+            continue
+        return True
+    return False
+
+
+def _overlaps(a0, a1, b0, b1) -> bool:
+    return a0 < b1 and b0 < a1
+
+
+def _cut_spans(text: str, spans: list) -> str:
+    """Text with ``spans`` removed. A change inside a span does not show up."""
+    if not spans:
+        return text
+    merged = []
+    for a, b in sorted(spans):
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    parts = []
+    pos = 0
+    for a, b in merged:
+        if a > pos:
+            parts.append(text[pos:a])
+        pos = max(pos, b)
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
+def _build_slice_model(text: str) -> dict:
+    tokens = _vhdl_tokens(text)
+    n = len(tokens)
+    regions = []
+    p = 0
+    while p < n:
+        if _is_tbf_run_if(tokens, p):
+            region, p = _parse_tbf_region(tokens, text, p)
+            regions.append(region)
+            continue
+        p += 1
+    calls = 0
+    for i, tok in enumerate(tokens):
+        if tok[1] == "tbf_run" and i + 1 < n and tokens[i + 1][0] == "lp":
+            calls += 1
+    if calls != len(regions):
+        raise MemoUncertain("unparsed tbf_run call")
+    seen = set()
+    for region in regions:
+        if region["name"] is None:
+            continue
+        if region["name"] in seen:
+            raise MemoUncertain(f"duplicate test name {region['name']}")
+        seen.add(region["name"])
+    for i, left in enumerate(regions):
+        for right in regions[i + 1:]:
+            if _overlaps(left["start"], left["end"], right["start"], right["end"]):
+                raise MemoUncertain("overlapping tbf_run regions")
+
+    decls = []
+    p = 0
+    while p < n:
+        val = tokens[p][1]
+        if val == "function" and p > 0 and tokens[p - 1][1] == "impure":
+            p += 1
+            continue
+        if val == "impure" or val in ("function", "procedure"):
+            span, p = _consume_subprogram(tokens, p)
+            if span is not None:
+                decls.append(span)
+            continue
+        if val == "constant":
+            span, p = _consume_constant(tokens, p)
+            decls.append(span)
+            continue
+        p += 1
+
+    region_spans = [(r["start"], r["end"]) for r in regions]
+    for i, decl in enumerate(decls):
+        for other in decls[i + 1:]:
+            if _overlaps(decl["start"], decl["end"], other["start"], other["end"]):
+                raise MemoUncertain("overlapping declarations")
+        for r0, r1 in region_spans:
+            if _overlaps(decl["start"], decl["end"], r0, r1):
+                raise MemoUncertain("declaration overlaps a test region")
+        hits = [
+            idx for idx, reg in enumerate(regions)
+            if _mentioned(tokens, decl["name"], reg["start"], reg["end"])
+        ]
+        outside_spans = region_spans + [(decl["start"], decl["end"])]
+        outside = _mentioned_outside(tokens, decl["name"], outside_spans)
+        if outside and hits:
+            raise MemoUncertain(
+                f"{decl['name']} used both inside and outside tests"
+            )
+        # One region and nowhere else: exclusive to that region. Zero refs
+        # (unreferenced) or several regions: shared remainder.
+        decl["owner"] = hits[0] if len(hits) == 1 and not outside else None
+    return {"regions": regions, "decls": decls}
+
+
+def _slice_model(text: str) -> dict:
+    h = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+    key = ("slice", h)
+    with _SLICE_LOCK:
+        hit = _AST_CACHE.get(key)
+        if hit is not None:
+            if hit[0] == "err":
+                raise MemoUncertain(hit[1])
+            return hit[1]
+        try:
+            model = _build_slice_model(text)
+        except MemoUncertain as exc:
+            _AST_CACHE[key] = ("err", str(exc))
+            raise
+        _AST_CACHE[key] = ("ok", model)
+        return model
+
+
+def per_test_digest(text: str, test_name: str) -> str:
+    """SHA-256 of one named test's slice of a bench file.
+
+    The slice is that test's ``if tbf_run("name")`` region, architecture- or
+    process-level constants, functions, and procedures that are referenced
+    only in that region, and the shared remainder of the file (everything
+    that is not another test's exclusive region or exclusive declaration).
+    A non-literal ``tbf_run(...)`` region is anonymous: it is left out of
+    every literal name and included for every other name, so the cases in
+    ``tb_tbf_rerun_suite`` share one region. An unreferenced declaration
+    stays in the shared remainder, so adding one changes every name.
+    ``run("name")`` is not a ``tbf_run`` region; a file with no ``tbf_run``
+    call is one shared remainder (the whole file).
+
+    Raises MemoUncertain on extended identifiers, a region or declaration
+    that does not parse, a name used both inside and outside tests,
+    overlapping spans, or duplicate literal test names.
+    """
+    model = _slice_model(text)
+    wanted = str(test_name).lower()
+    literal = [r for r in model["regions"] if r["name"] == wanted]
+    selected = literal if literal else [r for r in model["regions"] if r["name"] is None]
+    selected_ids = {id(r) for r in selected}
+    # Map owner index back to the region object.
+    regions = model["regions"]
+    own_decls = []
+    for decl in model["decls"]:
+        owner = decl.get("owner")
+        if owner is None:
+            continue
+        if id(regions[owner]) in selected_ids:
+            own_decls.append(decl)
+    cut = [(r["start"], r["end"]) for r in regions]
+    cut.extend(
+        (d["start"], d["end"]) for d in model["decls"] if d.get("owner") is not None
+    )
+    h = hashlib.sha256()
+    h.update(_cut_spans(text, cut).encode("utf-8", "surrogatepass"))
+    h.update(b"\0R")
+    for region in selected:
+        h.update(text[region["start"]:region["end"]].encode("utf-8", "surrogatepass"))
+        h.update(b"\0")
+    h.update(b"\0D")
+    for decl in own_decls:
+        h.update(text[decl["start"]:decl["end"]].encode("utf-8", "surrogatepass"))
+        h.update(b"\0")
+    return h.hexdigest()
+
+
 def static_inputs(
     root,
     *,
@@ -776,12 +1215,18 @@ def static_inputs(
     lib_sources: list,
     lib_proven: bool,
     extra_files: list = (),
+    test_name: str | None = None,
 ) -> dict:
     root_p = pathlib.Path(root)
     work_p = pathlib.Path(workdir)
     _NOINDEX_DIRS.add(os.path.normcase(os.path.abspath(str(work_p))).rstrip("\\/") + os.sep)
     _SCAN_ROOT[0] = root_p
     _note_stat_root(root_p)
+    source_reals = set()
+    for raw in sources:
+        src = pathlib.Path(raw)
+        if src.is_file():
+            source_reals.add(pathlib.Path(_realpath(src)))
     if lib_proven:
         vhdl_files = vhdl_closure(list(lib_sources) + list(sources), list(sources))
     else:
@@ -797,12 +1242,25 @@ def static_inputs(
 
     files = {}
     literal_pool = []
+    slice_wholes = {}
     for p in vhdl_files:
         digest = sha_file(p)
-        files[rel_key(p, root_p)] = digest
+        key = rel_key(p, root_p)
+        files[key] = digest
         if digest != "absent":
             info = scan_vhdl_file(p)
             literal_pool.extend(info["literals"])
+        if (
+            test_name
+            and digest != "absent"
+            and pathlib.Path(_realpath(p)) in source_reals
+        ):
+            text = pathlib.Path(p).read_bytes().decode("utf-8", "replace")
+            if _code_has_tbf_run(text):
+                # Slice digest in the record; whole-file hash only for the
+                # "changed during run" check (not part of hit equality).
+                files[key] = per_test_digest(text, test_name)
+                slice_wholes[key] = digest
 
     tbf_p = tbf_dir_under(root_p)
     for rel in RUNNER_FILES:
@@ -855,7 +1313,7 @@ def static_inputs(
         if key.startswith("TBF_") or key in ENV_EXACT:
             env[key] = norm_value(val, root_p)
 
-    return {
+    out = {
         "format": MEMO_FORMAT,
         "tb": tb,
         "sim": dict(sim),
@@ -865,6 +1323,11 @@ def static_inputs(
         "python": sys.version.split()[0],
         "lib_proven": bool(lib_proven),
     }
+    if test_name:
+        out["test"] = str(test_name)
+    if slice_wholes:
+        out["_slice_wholes"] = slice_wholes
+    return out
 
 
 def _under_any(path, roots) -> bool:
@@ -1393,16 +1856,23 @@ def _json_norm(obj):
     return json.loads(json.dumps(obj, sort_keys=True))
 
 
+def _static_view(obj):
+    """Drop the whole-file hashes kept only for the during-run check."""
+    if isinstance(obj, dict) and "_slice_wholes" in obj:
+        return {k: v for k, v in obj.items() if k != "_slice_wholes"}
+    return obj
+
+
 def _static_equal(a, b) -> bool:
     try:
-        return _json_norm(a) == _json_norm(b)
+        return _json_norm(_static_view(a)) == _json_norm(_static_view(b))
     except (TypeError, ValueError):
-        return a == b
+        return _static_view(a) == _static_view(b)
 
 
 def _first_static_diff(old, new) -> str:
-    old = old or {}
-    new = new or {}
+    old = _static_view(old or {})
+    new = _static_view(new or {})
     if not isinstance(old, dict) or not isinstance(new, dict):
         return "static"
     keys = sorted(set(old) | set(new))
@@ -1496,6 +1966,9 @@ def inputs_changed_during_run(static: dict, root, workdir, since_ns) -> list:
         return []
     prefix = rel_key(workdir, root).rstrip("/") + "/"
     changed = []
+    wholes = static.get("_slice_wholes") or {}
+    if not isinstance(wholes, dict):
+        wholes = {}
     for key, digest in (static.get("files") or {}).items():
         if key.startswith(prefix):
             continue
@@ -1510,6 +1983,9 @@ def inputs_changed_during_run(static: dict, root, workdir, since_ns) -> list:
             changed.append(key)
             continue
         mtime = st.st_mtime_ns
+        # A sliced bench file stores the slice in ``files`` and the whole-file
+        # hash in ``_slice_wholes``. The during-run check still compares bytes.
+        expect = wholes.get(key, digest)
         if mtime >= since_ns + _MTIME_TICK_NS:
             # Certainly written after the snapshot (even an edit + revert).
             changed.append(key)
@@ -1518,7 +1994,7 @@ def inputs_changed_during_run(static: dict, root, workdir, since_ns) -> list:
             # after the snapshot can carry an mtime slightly before it.
             # Compare the bytes directly (no stat index).
             try:
-                if _hash_open(path) != digest:
+                if _hash_open(path) != expect:
                     changed.append(key)
             except OSError:
                 changed.append(key)

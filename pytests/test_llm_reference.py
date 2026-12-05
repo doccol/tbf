@@ -11,7 +11,7 @@ import pytest
 from _tbf_cli_util import have, run_tbf
 
 ROOT = repo_root()
-DOC = tbf_lib_dir() / "docs" / "LLM_REFERENCE.md"
+DOC = tbf_lib_dir() / "docs" / "reference" / "LLM_REFERENCE.md"
 
 
 def _templates() -> list[tuple[str, str]]:

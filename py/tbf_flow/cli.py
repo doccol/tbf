@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -155,7 +156,56 @@ def _flow_name(item) -> str:
     return materialize(item).name
 
 
+def _load_summary(path: str | Path):
+    src = Path(path)
+    try:
+        text = src.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"cannot read summary {src}: {exc}") from exc
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"summary {src} is not JSON: {exc}") from exc
+
+
+def cmd_peer_report(args: argparse.Namespace) -> int:
+    """Compare two recorded summaries. Does not start a simulator or a board."""
+    sim_path = getattr(args, "sim_summary", None)
+    peer_path = getattr(args, "peer_summary", None)
+    if not sim_path or not peer_path:
+        print(
+            "tbf: flow: --peer-report needs --sim-summary and --peer-summary",
+            file=sys.stderr,
+        )
+        return 2
+    from tbf_flow.report import peer_card, peer_human, peer_llm
+
+    try:
+        card = peer_card(_load_summary(sim_path), _load_summary(peer_path))
+    except ValueError as exc:
+        print(f"tbf: flow: {exc}", file=sys.stderr)
+        return 2
+    out = getattr(args, "out", None)
+    if out:
+        dest = Path(out)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(card, indent=2) + "\n", encoding="utf-8")
+    fmt = getattr(args, "format", "human") or "human"
+    if fmt == "json":
+        emit_format("json", [], card)
+    elif fmt == "llm":
+        emit_format("llm", peer_llm(card).splitlines(), card)
+    else:
+        emit_format(fmt if fmt != "card" else "human", peer_human(card).splitlines(), card)
+    return 0 if int(card["mismatch"]) == 0 else 1
+
+
 def cmd_flow(args: argparse.Namespace) -> int:
+    if getattr(args, "peer_report", False):
+        return cmd_peer_report(args)
+    if not getattr(args, "spec", None):
+        print("tbf: flow: missing spec (or pass --peer-report)", file=sys.stderr)
+        return 2
     path = Path(str(args.spec))
     try:
         flows, default_tb = load_spec(path)
@@ -288,9 +338,25 @@ def cmd_flow(args: argparse.Namespace) -> int:
     return rc
 
 
+def _add_peer_report_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--peer-report",
+        action="store_true",
+        help="compare recorded --sim-summary and --peer-summary JSON; no simulator and no board",
+    )
+    parser.add_argument("--sim-summary", default=None, help="recorded simulation summary JSON")
+    parser.add_argument("--peer-summary", default=None, help="recorded peer summary JSON")
+    parser.add_argument("--out", default=None, help="write the peer-report card JSON to PATH")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="tbf_flow")
-    parser.add_argument("spec", help="YAML flow table or Python flow module")
+    parser.add_argument(
+        "spec",
+        nargs="?",
+        default=None,
+        help="YAML flow table or Python flow module (omit with --peer-report)",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--sim", choices=("ghdl", "nvc", "fork", "questa"), help="simulator (default: TBF_SIM, .tbf.yaml, questa)")
     mode.add_argument("--board", help="board IP for HIL (UDP peer)")
@@ -331,6 +397,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="debug: corrupt this beat on the board to prove localization",
     )
+    _add_peer_report_args(parser)
     parser.set_defaults(func=cmd_flow)
     return parser
 

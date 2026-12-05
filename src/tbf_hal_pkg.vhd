@@ -5,12 +5,12 @@
 --   tbf_hal_portable_body.vhd  pure VHDL, caps=0, file of character / memory
 --   tbf_hal_nvc_body.vhd       VHPIDIRECT bindings to tbf_abi_v1, with the
 --                              portable backend as a capability-gated fallback
--- The package itself has no C and no foreign attributes. See docs/HAL.md and
--- docs/TBF_ABI.md. Analyse first among the HAL files, library tbf.
+-- The package itself has no C and no foreign attributes. See docs/design/HAL.md and
+-- docs/reference/TBF_ABI.md. Analyse first among the HAL files, library tbf.
 --------------------------------------------------------------------------------
 package tbf_hal_pkg is
 
-  -- Capability bit indices, matching TBF_CAP_* in docs/TBF_ABI.md.
+  -- Capability bit indices, matching TBF_CAP_* in docs/reference/TBF_ABI.md.
   constant TBF_CAP_SHM     : natural := 0;
   constant TBF_CAP_BLOB    : natural := 1;
   constant TBF_CAP_WALL    : natural := 2;
@@ -21,7 +21,7 @@ package tbf_hal_pkg is
   constant TBF_CAP_XGUARD  : natural := 7;
   constant TBF_CAP_NET     : natural := 8;
 
-  -- Status codes, matching TBF_ABI_* in docs/TBF_ABI.md.
+  -- Status codes, matching TBF_ABI_* in docs/reference/TBF_ABI.md.
   constant TBF_HAL_OK          : integer := 0;
   constant TBF_HAL_ERR_CAP     : integer := -1;
   constant TBF_HAL_ERR_ARG     : integer := -2;

@@ -1067,8 +1067,10 @@ def test_subtest_filter_isolation_keep_going_and_cfg_seeds(sim: str, tmp_path: P
     assert any(f.get("what") in ("filter_empty", "no_checks") for f in s_empty["failures"])
 
     # (d) --isolate-tests pinpoints failing sub-test while siblings pass
+    # Questa Starter allows one vsim session.
+    jobs = "1" if sim == "questa" else "2"
     p_iso_ok = run_tbf(
-        ["run", "tb_tbf_axil", "--sim", sim, "--isolate-tests", "-j", "2", "--workdir", str(tmp_path / "w_iso_ok"), "--format", "json"]
+        ["run", "tb_tbf_axil", "--sim", sim, "--isolate-tests", "-j", jobs, "--workdir", str(tmp_path / "w_iso_ok"), "--format", "json"]
     )
     assert p_iso_ok.returncode == 0, p_iso_ok.stdout + p_iso_ok.stderr
     iso_ok = json.loads(p_iso_ok.stdout)
@@ -1084,7 +1086,7 @@ def test_subtest_filter_isolation_keep_going_and_cfg_seeds(sim: str, tmp_path: P
             "g_FAIL=1",
             "--isolate-tests",
             "-j",
-            "2",
+            jobs,
             "--workdir",
             str(tmp_path / "w_iso_fail"),
             "--format",
@@ -1154,7 +1156,7 @@ end architecture;
     )
     w_seeds = tmp_path / "w_seeds"
     p_seeds = run_tbf(
-        ["run", "tb_cfg_seed", "--sim", sim, "--src", str(tb_seed), "--workdir", str(w_seeds), "--seeds", "1..4", "-j", "2"]
+        ["run", "tb_cfg_seed", "--sim", sim, "--src", str(tb_seed), "--workdir", str(w_seeds), "--seeds", "1..4", "-j", jobs]
     )
     assert p_seeds.returncode == 0, p_seeds.stdout + p_seeds.stderr
     seen_seeds = set()

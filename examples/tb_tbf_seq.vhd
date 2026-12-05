@@ -175,10 +175,11 @@ begin
       fsm_seq.expect_change(fsm_state, ST_ARM, 50 ns, what => "enter_arm");
       fsm_seq.expect_path(
         fsm_state,
-        (ST_ARM, ST_RUN, ST_COOL, ST_IDLE),
-        (20 ns, 60 ns, 20 ns),
-        (80 ns, 120 ns, 80 ns),
-        "fsm_bad_path"
+        fsm_seq.t_state_vec'(ST_ARM, ST_RUN, ST_COOL, ST_IDLE),
+        fsm_seq.t_time_vec'(20 ns, 60 ns, 20 ns),
+        fsm_seq.t_time_vec'(80 ns, 120 ns, 80 ns),
+        "fsm_bad_path",
+        glitch => TBF_GLITCH_STRICT
       );
       tbf_finish;
       wait;
@@ -219,10 +220,11 @@ begin
     fsm_seq.expect_change(fsm_state, ST_ARM, 50 ns, what => "fsm_enter_arm");
     fsm_seq.expect_path(
       fsm_state,
-      (ST_ARM, ST_RUN, ST_COOL, ST_IDLE),
-      (20 ns, 60 ns, 20 ns),
-      (80 ns, 120 ns, 80 ns),
-      "fsm_nominal"
+      fsm_seq.t_state_vec'(ST_ARM, ST_RUN, ST_COOL, ST_IDLE),
+      fsm_seq.t_time_vec'(20 ns, 60 ns, 20 ns),
+      fsm_seq.t_time_vec'(80 ns, 120 ns, 80 ns),
+      "fsm_nominal",
+      glitch => TBF_GLITCH_STRICT
     );
 
     tbf_finish;

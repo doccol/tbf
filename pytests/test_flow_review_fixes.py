@@ -67,7 +67,7 @@ def test_env_home_default_is_not_hardcoded(monkeypatch):
 
 
 def test_no_hardcoded_home_box_in_flow_and_tests():
-    # a "/home/box" HOME may only be a guarded fallback, never an unconditional assignment
+    # a hard-coded HOME may only be a guarded fallback, never an unconditional assignment
     here = Path(__file__).resolve()
     offenders = []
     for base in (ROOT / "py" / "tbf_flow", ROOT / "pytests"):
@@ -75,6 +75,6 @@ def test_no_hardcoded_home_box_in_flow_and_tests():
             if path.resolve() == here:
                 continue
             for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if "HOME" in line and '"/home/box"' in line and "sim_home" not in line:
+                if "HOME" in line and "/home/box" in line and "sim_home" not in line:
                     offenders.append(f"{path.name}:{n}: {line.strip()}")
     assert offenders == [], offenders

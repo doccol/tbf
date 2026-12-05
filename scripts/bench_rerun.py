@@ -10,7 +10,7 @@ Three wall times, each a ``python -m tbf run tb_tbf_rerun_suite``:
 3. affected_since_s — flip ``c_RERUN_TOKEN`` in a temporary worktree copy of
    ``examples/tb_tbf_rerun_suite.vhd``, then
    ``tbf run --memo --affected-since REF``. REF is that worktree's HEAD.
-   The edit is unstaged, so ``git diff REF`` sees it (``docs/MEMO.md``).
+   The edit is unstaged, so ``git diff REF`` sees it (``docs/guides/VERIFY.md``).
    The bench must run, the memo must miss on that VHDL file, and ``token``
    must be in ``ran`` rather than ``skipped``.
 
