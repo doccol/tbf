@@ -45,6 +45,18 @@ def affected_benches(changed_files: list[Path], start_cwd: Path) -> list[str]:
     return hit
 
 
+def _plan_next_runs(
+    tb: str,
+    run_argv: list[str],
+    hits: list[str],
+) -> list[tuple[str, list[str]]]:
+    """Build per-bench ``tbf`` argvs when workspace changes affect 1+ benches."""
+    if tb != "workspace" or not hits:
+        return [(tb, list(run_argv))]
+    tail = [a for a in run_argv[1:] if a not in ("workspace", "--discover")]
+    return [(hit, ["run", hit, *tail]) for hit in hits]
+
+
 def run_watch_loop(
     tb: str,
     run_argv: list[str],
@@ -59,14 +71,17 @@ def run_watch_loop(
     last_rc = 0
     runs = 0
     prev = _snapshot_mtimes(watch_paths)
-    pending_argv = list(run_argv)
-    label = tb
+    pending_runs: list[tuple[str, list[str]]] = [(tb, list(run_argv))]
 
     while True:
         runs += 1
-        print(f"\n[tbf watch #{runs}] running {label} ...", flush=True)
-        proc = subprocess.run([sys.executable, "-m", "tbf", *pending_argv], cwd=str(cwd))
-        last_rc = proc.returncode
+        cycle_rc = 0
+        for label, argv in pending_runs:
+            print(f"\n[tbf watch #{runs}] running {label} ...", flush=True)
+            proc = subprocess.run([sys.executable, "-m", "tbf", *argv], cwd=str(cwd))
+            if proc.returncode != 0:
+                cycle_rc = proc.returncode
+        last_rc = cycle_rc
         if max_runs > 0 and runs >= max_runs:
             return last_rc
         print("[tbf watch] waiting for .vhd changes (Ctrl-C to stop)...", flush=True)
@@ -79,19 +94,8 @@ def run_watch_loop(
                     prev = cur
                     if changed:
                         print(f"[tbf watch] changed: {changed[0].name}", flush=True)
-                    if tb == "workspace" and changed:
-                        hits = affected_benches(changed, cwd)
-                        if hits:
-                            label = ", ".join(hits)
-                            # Re-run only affected benches by passing a pattern or running sequentially
-                            if len(hits) == 1:
-                                pending_argv = ["run", hits[0], *[a for a in run_argv[1:] if a != tb]]
-                            else:
-                                # Run each affected bench sequentially on next cycle via a small runner or workspace filter
-                                pending_argv = list(run_argv)
-                        else:
-                            label = "workspace"
-                            pending_argv = list(run_argv)
+                    hits = affected_benches(changed, cwd) if (tb == "workspace" and changed) else []
+                    pending_runs = _plan_next_runs(tb, run_argv, hits)
                     break
         except KeyboardInterrupt:
             print("\n[tbf watch] stopped.")

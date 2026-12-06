@@ -25,11 +25,13 @@ from tbf_cosim.sims import repo_root, tbf_lib_dir
 from . import memo as _memo
 
 __all__ = [
+    "BenchConfig",
     "UnitFile",
     "WorkspaceConfig",
     "discover_benches",
     "entity_in_file",
     "find_workspace_config",
+    "interpolate_vars",
     "load_workspace_config",
     "resolve_dag",
 ]
@@ -56,6 +58,24 @@ _INST_COMP_RE = re.compile(
 _PORT_CLAUSE_RE = re.compile(r"\bport\s*\(")
 
 _BUILTIN_LIBS = frozenset({"ieee", "std", "tbf", "vunit_lib", "osvvm"})
+_SIM_DIR_PARTS = frozenset({"sim", "models", "model", "behav", "behavioral"})
+_SYNTH_DIR_PARTS = frozenset({"synth", "syn", "impl", "fpga"})
+_ENV_INTERP_RE = re.compile(r"\$\{env:([A-Za-z_][A-Za-z0-9_]*)(?::([^}]*))?\}")
+
+
+@dataclass
+class BenchConfig:
+    generics: dict[str, str] = field(default_factory=dict)
+    mkdir: list[str] = field(default_factory=list)
+    stage_files: list[str] = field(default_factory=list)
+    timeout_s: float | None = None
+    exclude: list[str] = field(default_factory=list)
+    sources: list[str] = field(default_factory=list)
+    isolate_tests: bool | None = None
+    allow_assert: bool | None = None
+    stop_time: str | None = None
+    skip: bool = False
+    tags: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -67,6 +87,110 @@ class WorkspaceConfig:
     allow_assert: bool = False
     libraries: dict[str, list[str]] = field(default_factory=dict)
     has_custom_sources: bool = False
+    exclude: list[str] = field(default_factory=list)
+    prefer: list[str] = field(default_factory=list)
+    timeout_s: float | None = None
+    osvvm_dir: str | None = None
+    benches: dict[str, BenchConfig] = field(default_factory=dict)
+
+    def bench_config(self, tb: str) -> BenchConfig | None:
+        key = str(tb or "").strip().lower()
+        if not key or not self.benches:
+            return None
+        if key in self.benches:
+            return self.benches[key]
+        for pat, cfg in self.benches.items():
+            if any(ch in pat for ch in "*?[") and fnmatch.fnmatchcase(key, pat):
+                return cfg
+        return None
+
+
+def interpolate_vars(
+    value: str,
+    *,
+    root: Path,
+    tb_dir: Path | None = None,
+    workdir: Path | None = None,
+) -> str:
+    """Expand ``${root}``, ``${tb_dir}``, ``${workdir}``, and ``${env:NAME[:default]}``."""
+    out = str(value)
+    out = out.replace("${root}", root.resolve().as_posix())
+    if tb_dir is not None:
+        out = out.replace("${tb_dir}", tb_dir.resolve().as_posix())
+    if workdir is not None:
+        out = out.replace("${workdir}", workdir.resolve().as_posix())
+
+    def _repl(m: re.Match[str]) -> str:
+        name = m.group(1)
+        default = m.group(2) if m.group(2) is not None else ""
+        return os.environ.get(name, default)
+
+    return _ENV_INTERP_RE.sub(_repl, out)
+
+
+def _as_str_list(raw: object) -> list[str]:
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if x is not None and str(x).strip()]
+    if isinstance(raw, str) and raw.strip():
+        return [raw.strip()]
+    return []
+
+
+def _as_opt_bool(raw: object) -> bool | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    txt = str(raw).strip().lower()
+    if txt in {"1", "true", "yes", "on"}:
+        return True
+    if txt in {"0", "false", "no", "off"}:
+        return False
+    return None
+
+
+def _as_opt_float(raw: object) -> float | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _matches_glob(rel_posix: str, pattern: str, *, full_posix: str = "") -> bool:
+    pat = str(pattern or "").strip().replace("\\", "/")
+    if not pat:
+        return False
+    parts: list[str] = ["^"]
+    i = 0
+    n = len(pat)
+    while i < n:
+        if pat[i : i + 3] == "**/":
+            parts.append("(?:.*/)?")
+            i += 3
+            continue
+        if pat[i : i + 2] == "**":
+            parts.append(".*")
+            i += 2
+            continue
+        ch = pat[i]
+        if ch == "*":
+            parts.append("[^/]*")
+        elif ch == "?":
+            parts.append("[^/]")
+        else:
+            parts.append(re.escape(ch))
+        i += 1
+    parts.append("$")
+    rx = re.compile("".join(parts))
+    if rx.match(rel_posix) is not None:
+        return True
+    if "/" not in pat and rx.match(rel_posix.rsplit("/", 1)[-1]) is not None:
+        return True
+    if full_posix and rx.match(full_posix) is not None:
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -86,8 +210,14 @@ class UnitFile:
 def find_workspace_config(start_cwd: Path | None = None) -> Path | None:
     """Walk upward from ``start_cwd`` for ``.tbf.yaml``, else check ``repo_root()``.
 
-    When ``TBF_PROJECT_ROOT`` is explicitly set, ``repo_root()`` takes priority.
+    ``TBF_CONFIG_FILE`` (when pointing to an existing file) takes highest priority,
+    followed by ``TBF_PROJECT_ROOT``.
     """
+    env_cfg = os.environ.get("TBF_CONFIG_FILE", "").strip()
+    if env_cfg:
+        cfg_p = Path(env_cfg).expanduser()
+        if cfg_p.is_file():
+            return cfg_p.resolve()
     if os.environ.get("TBF_PROJECT_ROOT"):
         env_cand = repo_root() / CONFIG_NAME
         return env_cand if env_cand.is_file() else None
@@ -104,29 +234,15 @@ def find_workspace_config(start_cwd: Path | None = None) -> Path | None:
     return None
 
 
-def load_workspace_config(start_cwd: Path | None = None) -> WorkspaceConfig:
-    cfg_path = find_workspace_config(start_cwd)
-    if cfg_path is None:
-        if os.environ.get("TBF_PROJECT_ROOT"):
-            return WorkspaceConfig(root=repo_root())
-        cwd = (start_cwd or Path.cwd()).resolve()
-        rr = repo_root().resolve()
-        try:
-            cwd.relative_to(rr)
-            return WorkspaceConfig(root=rr)
-        except ValueError:
-            return WorkspaceConfig(root=cwd)
-    root = cfg_path.parent.resolve()
+def load_workspace_file(cfg_path: Path, *, root: Path | None = None) -> WorkspaceConfig:
+    """Parse an explicit workspace YAML file with optional ``root`` override."""
+    ws_root = (root or cfg_path.parent).resolve()
     raw = load_yaml(cfg_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
-        return WorkspaceConfig(root=root, config_path=cfg_path)
+        return WorkspaceConfig(root=ws_root, config_path=cfg_path)
     sim = str(raw["sim"]).strip().lower() if raw.get("sim") else None
     stop_time = str(raw["stop_time"]).strip() if raw.get("stop_time") else None
-    raw_allow = raw.get("allow_assert")
-    if isinstance(raw_allow, bool):
-        allow_assert = raw_allow
-    else:
-        allow_assert = str(raw_allow or "").strip().lower() in {"1", "true", "yes", "on"}
+    allow_assert = bool(_as_opt_bool(raw.get("allow_assert")))
     libs: dict[str, list[str]] = {}
     has_custom = False
     raw_srcs = raw.get("sources")
@@ -145,15 +261,77 @@ def load_workspace_config(start_cwd: Path | None = None) -> WorkspaceConfig:
                 libs.setdefault(key, []).extend(str(x) for x in patterns if x)
             elif isinstance(patterns, str) and patterns.strip():
                 libs.setdefault(key, []).append(patterns.strip())
+
+    exclude = _as_str_list(raw.get("exclude"))
+    prefer = _as_str_list(raw.get("prefer"))
+    timeout_s = _as_opt_float(raw.get("timeout_s") if raw.get("timeout_s") is not None else raw.get("timeout"))
+    raw_osvvm = raw.get("osvvm_dir") if raw.get("osvvm_dir") is not None else raw.get("osvvm")
+    osvvm_dir = str(raw_osvvm).strip() if raw_osvvm else None
+
+    benches: dict[str, BenchConfig] = {}
+    raw_benches = raw.get("benches")
+    if isinstance(raw_benches, dict):
+        for bname, bdata in raw_benches.items():
+            if not isinstance(bdata, dict):
+                continue
+            bkey = str(bname).strip().lower()
+            if not bkey:
+                continue
+            gens_raw = bdata.get("generics")
+            gens: dict[str, str] = {}
+            if isinstance(gens_raw, dict):
+                gens = {str(gk): str(gv) for gk, gv in gens_raw.items()}
+            b_timeout = _as_opt_float(
+                bdata.get("timeout_s") if bdata.get("timeout_s") is not None else bdata.get("timeout")
+            )
+            b_stage = bdata.get("stage_files") if bdata.get("stage_files") is not None else bdata.get("stage")
+            benches[bkey] = BenchConfig(
+                generics=gens,
+                mkdir=_as_str_list(bdata.get("mkdir")),
+                stage_files=_as_str_list(b_stage),
+                timeout_s=b_timeout,
+                exclude=_as_str_list(bdata.get("exclude")),
+                sources=_as_str_list(bdata.get("sources")),
+                isolate_tests=_as_opt_bool(bdata.get("isolate_tests")),
+                allow_assert=_as_opt_bool(bdata.get("allow_assert")),
+                stop_time=str(bdata["stop_time"]).strip() if bdata.get("stop_time") else None,
+                skip=bool(_as_opt_bool(bdata.get("skip")) or False),
+                tags=_as_str_list(bdata.get("tags")),
+            )
+
     return WorkspaceConfig(
-        root=root,
+        root=ws_root,
         config_path=cfg_path,
         sim=sim,
         stop_time=stop_time,
         allow_assert=allow_assert,
         libraries=libs,
         has_custom_sources=has_custom,
+        exclude=exclude,
+        prefer=prefer,
+        timeout_s=timeout_s,
+        osvvm_dir=osvvm_dir,
+        benches=benches,
     )
+
+
+def load_workspace_config(start_cwd: Path | None = None) -> WorkspaceConfig:
+    cfg_path = find_workspace_config(start_cwd)
+    ws_root_env = os.environ.get("TBF_WORKSPACE_ROOT", "").strip()
+    root_override = Path(ws_root_env).expanduser().resolve() if ws_root_env else None
+    if cfg_path is None:
+        if root_override is not None:
+            return WorkspaceConfig(root=root_override)
+        if os.environ.get("TBF_PROJECT_ROOT"):
+            return WorkspaceConfig(root=repo_root())
+        cwd = (start_cwd or Path.cwd()).resolve()
+        rr = repo_root().resolve()
+        try:
+            cwd.relative_to(rr)
+            return WorkspaceConfig(root=rr)
+        except ValueError:
+            return WorkspaceConfig(root=cwd)
+    return load_workspace_file(cfg_path, root=root_override)
 
 
 def _is_skipped(path: Path, root: Path, tbf_src: Path, tbf_adapters: Path) -> bool:
@@ -177,6 +355,17 @@ def _is_skipped(path: Path, root: Path, tbf_src: Path, tbf_adapters: Path) -> bo
     return False
 
 
+def _is_excluded(path: Path, root: Path, patterns: list[str]) -> bool:
+    if not patterns:
+        return False
+    full_posix = path.resolve().as_posix()
+    try:
+        rel_posix = path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        rel_posix = full_posix
+    return any(_matches_glob(rel_posix, pat, full_posix=full_posix) for pat in patterns)
+
+
 def _default_patterns(ws_root: Path) -> list[str]:
     lib_dir = tbf_lib_dir().resolve()
     if ws_root.resolve() == lib_dir:
@@ -198,10 +387,18 @@ def _default_patterns(ws_root: Path) -> list[str]:
     ]
 
 
-def _expand_library_files(cfg: WorkspaceConfig, extra_files: list[Path] | None = None) -> list[tuple[str, Path]]:
+def _expand_library_files(
+    cfg: WorkspaceConfig,
+    extra_files: list[Path] | None = None,
+    *,
+    extra_excludes: list[str] | None = None,
+    keep_files: set[Path] | None = None,
+) -> list[tuple[str, Path]]:
     tbf_dir = tbf_lib_dir().resolve()
     tbf_src = tbf_dir / "src"
     tbf_adapters = tbf_dir / "adapters"
+    excludes = [*cfg.exclude, *(extra_excludes or [])]
+    kept = {p.resolve() for p in (keep_files or set())}
 
     lib_patterns = dict(cfg.libraries) if cfg.has_custom_sources else {"work": _default_patterns(cfg.root)}
     seen: set[tuple[str, Path]] = set()
@@ -218,6 +415,8 @@ def _expand_library_files(cfg: WorkspaceConfig, extra_files: list[Path] | None =
                     continue
                 if lib == "work" and _is_skipped(p, cfg.root, tbf_src, tbf_adapters):
                     continue
+                if p not in kept and _is_excluded(p, cfg.root, excludes):
+                    continue
                 key = (lib, p)
                 if key not in seen:
                     seen.add(key)
@@ -226,6 +425,8 @@ def _expand_library_files(cfg: WorkspaceConfig, extra_files: list[Path] | None =
     for extra in extra_files or []:
         p = extra.resolve()
         if p.is_file():
+            if p not in kept and _is_excluded(p, cfg.root, excludes):
+                continue
             key = ("work", p)
             if key not in seen:
                 seen.add(key)
@@ -249,33 +450,41 @@ def _scan_top_entities(cleaned: str) -> tuple[str, ...]:
 def scan_unit_file(path: Path, library: str = "work") -> UnitFile:
     text = path.read_text(encoding="utf-8", errors="replace")
     cleaned, _lits = _memo._strip_vhdl(text.lower())
-    entities = tuple(dict.fromkeys(_ENT_DEF_RE.findall(cleaned)))
-    packages = tuple(dict.fromkeys(_PKG_DEF_RE.findall(cleaned)))
-    contexts = tuple(dict.fromkeys(_CTX_DEF_RE.findall(cleaned)))
-    archs = tuple(dict.fromkeys(_ARCH_DEF_RE.findall(cleaned)))
-    bodies = tuple(dict.fromkeys(_BODY_DEF_RE.findall(cleaned)))
-    cfg_ents = tuple(ent for _cfg, ent in _CFG_DEF_RE.findall(cleaned))
+    entities = tuple(dict.fromkeys(_ENT_DEF_RE.findall(cleaned))) if "entity" in cleaned else ()
+    packages = tuple(dict.fromkeys(_PKG_DEF_RE.findall(cleaned))) if "package" in cleaned else ()
+    contexts = tuple(dict.fromkeys(_CTX_DEF_RE.findall(cleaned))) if "context" in cleaned else ()
+    archs = tuple(dict.fromkeys(_ARCH_DEF_RE.findall(cleaned))) if "architecture" in cleaned else ()
+    bodies = tuple(dict.fromkeys(_BODY_DEF_RE.findall(cleaned))) if "body" in cleaned else ()
+    cfg_ents = tuple(ent for _cfg, ent in _CFG_DEF_RE.findall(cleaned)) if "configuration" in cleaned else ()
 
     deps: list[tuple[str, str]] = []
-    for ref_lib, unit in _USE_REF_RE.findall(cleaned):
-        target_lib = library if ref_lib == "work" else ref_lib
-        if target_lib not in _BUILTIN_LIBS and unit != "all":
-            deps.append((target_lib, unit))
-    for ref_lib, ctx in _CTX_REF_RE.findall(cleaned):
-        target_lib = library if ref_lib == "work" else ref_lib
-        if target_lib not in _BUILTIN_LIBS:
-            deps.append((target_lib, ctx))
-    for ref_lib, ent in _ENT_REF_RE.findall(cleaned):
-        target_lib = library if ref_lib == "work" else ref_lib
-        if target_lib not in _BUILTIN_LIBS:
-            deps.append((target_lib, ent))
+    if "use" in cleaned:
+        for ref_lib, unit in _USE_REF_RE.findall(cleaned):
+            target_lib = library if ref_lib == "work" else ref_lib
+            if target_lib not in _BUILTIN_LIBS and unit != "all":
+                deps.append((target_lib, unit))
+    if "context" in cleaned:
+        for ref_lib, ctx in _CTX_REF_RE.findall(cleaned):
+            target_lib = library if ref_lib == "work" else ref_lib
+            if target_lib not in _BUILTIN_LIBS:
+                deps.append((target_lib, ctx))
+    if "entity" in cleaned:
+        for ref_lib, ent in _ENT_REF_RE.findall(cleaned):
+            target_lib = library if ref_lib == "work" else ref_lib
+            if target_lib not in _BUILTIN_LIBS:
+                deps.append((target_lib, ent))
     for ent in cfg_ents:
         deps.append((library, ent))
 
-    comps = list(dict.fromkeys([*_COMP_DECL_RE.findall(cleaned), *_INST_COMP_RE.findall(cleaned)]))
+    raw_comps: list[str] = []
+    if "component" in cleaned:
+        raw_comps.extend(_COMP_DECL_RE.findall(cleaned))
+    if "map" in cleaned:
+        raw_comps.extend(_INST_COMP_RE.findall(cleaned))
+    comps = list(dict.fromkeys(raw_comps))
     # Filter VHDL keywords that might appear before generic/port map in unusual formatting
     comps = [c for c in comps if c not in {"entity", "configuration", "component", "work"}]
-    tops = _scan_top_entities(cleaned)
+    tops = _scan_top_entities(cleaned) if entities else ()
 
     return UnitFile(
         library=library,
@@ -311,11 +520,52 @@ class DagResolution:
     found: bool
 
 
+def _select_primary_provider(
+    providers: list[UnitFile],
+    ws_root: Path,
+    prefer: list[str],
+    *,
+    explicit_file: Path | None = None,
+) -> UnitFile:
+    if len(providers) == 1:
+        return providers[0]
+    if explicit_file is not None:
+        for uf in providers:
+            if uf.path == explicit_file:
+                return uf
+
+    def _score(uf: UnitFile) -> tuple[int, int, str]:
+        full_posix = uf.path.resolve().as_posix()
+        try:
+            rel_path = uf.path.resolve().relative_to(ws_root.resolve())
+            rel_posix = rel_path.as_posix()
+            parts_low = {part.lower() for part in rel_path.parts[:-1]}
+        except ValueError:
+            rel_posix = full_posix
+            parts_low = {part.lower() for part in uf.path.parts[:-1]}
+        pref_idx = len(prefer)
+        for i, pat in enumerate(prefer):
+            if _matches_glob(rel_posix, pat, full_posix=full_posix):
+                pref_idx = i
+                break
+        if parts_low & _SIM_DIR_PARTS:
+            sim_rank = 0
+        elif parts_low & _SYNTH_DIR_PARTS:
+            sim_rank = 2
+        else:
+            sim_rank = 1
+        return (pref_idx, sim_rank, rel_posix)
+
+    return min(providers, key=_score)
+
+
 def resolve_dag(
     tb_or_path: str,
     *,
     start_cwd: Path | None = None,
     cfg: WorkspaceConfig | None = None,
+    extra_excludes: list[str] | None = None,
+    extra_sources: list[Path] | None = None,
 ) -> DagResolution:
     """Resolve ``tb_or_path`` (entity name or ``.vhd`` file path) and its transitive RTL closure."""
     cwd = (start_cwd or Path.cwd()).resolve()
@@ -328,6 +578,17 @@ def resolve_dag(
         if resolved_cand.is_file():
             explicit_file = resolved_cand.resolve()
 
+    if explicit_file is not None:
+        top_ent = entity_in_file(explicit_file)
+        if not top_ent:
+            return DagResolution(top=explicit_file.stem, work_sources=[str(explicit_file)], lib_sources=[], found=True)
+        top_name = top_ent.lower()
+    else:
+        top_name = tb_or_path.strip().lower()
+
+    bench_cfg = ws.bench_config(top_name)
+    excludes = [*(extra_excludes or []), *(bench_cfg.exclude if bench_cfg else [])]
+
     extra = [explicit_file] if explicit_file is not None else []
     if explicit_file is not None:
         # Also include sibling .vhd files in the explicit file's directory and ../rtl if present
@@ -337,22 +598,25 @@ def resolve_dag(
                 for p in sorted(sd.glob("*.vhd")):
                     if p.is_file():
                         extra.append(p.resolve())
+    for p in extra_sources or []:
+        if p.is_file():
+            extra.append(p.resolve())
+    if bench_cfg and bench_cfg.sources:
+        for pat in bench_cfg.sources:
+            full_pat = str(ws.root / pat) if not os.path.isabs(pat) else pat
+            for raw_m in sorted(_glob.glob(full_pat, recursive=True)):
+                pm = Path(raw_m).resolve()
+                if pm.is_file():
+                    extra.append(pm)
 
-    candidates = _expand_library_files(ws, extra)
+    keep_files = {explicit_file} if explicit_file is not None else None
+    candidates = _expand_library_files(ws, extra, extra_excludes=excludes, keep_files=keep_files)
     units: list[UnitFile] = []
     for lib_name, path in candidates:
         try:
             units.append(scan_unit_file(path, lib_name))
         except OSError:
             continue
-
-    if explicit_file is not None:
-        top_ent = entity_in_file(explicit_file)
-        if not top_ent:
-            return DagResolution(top=explicit_file.stem, work_sources=[str(explicit_file)], lib_sources=[], found=True)
-        top_name = top_ent.lower()
-    else:
-        top_name = tb_or_path.strip().lower()
 
     # Index primary definitions: (lib, unit_name) -> list[UnitFile]
     primary_idx: dict[tuple[str, str], list[UnitFile]] = {}
@@ -369,6 +633,24 @@ def resolve_dag(
             secondary_idx.setdefault((uf.library, ent), []).append(uf)
         for pkg in uf.bodies_of:
             secondary_idx.setdefault((uf.library, pkg), []).append(uf)
+
+    # Collapse duplicate primary unit definitions (e.g. sim/ behavioural model shadowing rtl/ stub)
+    for key_unit, provs in list(primary_idx.items()):
+        if len(provs) <= 1:
+            continue
+        pref_file = explicit_file if key_unit == ("work", top_name) else None
+        winner = _select_primary_provider(provs, ws.root, ws.prefer, explicit_file=pref_file)
+        primary_idx[key_unit] = [winner]
+        lib_u, unit_name = key_unit
+        sec_list = secondary_idx.get(key_unit)
+        if sec_list:
+            loser_paths = {
+                u.path
+                for u in provs
+                if u.path != winner.path and unit_name in (*u.entities, *u.packages)
+            }
+            if loser_paths:
+                secondary_idx[key_unit] = [u for u in sec_list if u.path not in loser_paths]
 
     # Locate top entity
     roots = list(primary_idx.get(("work", top_name), []))
@@ -425,13 +707,17 @@ def resolve_dag(
     deps_of: dict[tuple[str, Path], set[tuple[str, Path]]] = {k: set() for k in nodes}
 
     for key, uf in needed.items():
-        # Secondary unit depends on its primary unit's file
+        # Secondary unit depends on its primary unit's file (skip when defined in same file)
         for ent in uf.architectures_of:
+            if ent in uf.entities:
+                continue
             for prim in primary_idx.get((uf.library, ent), []):
                 pk = (prim.library, prim.path)
                 if pk in needed and pk != key:
                     deps_of[key].add(pk)
         for pkg in uf.bodies_of:
+            if pkg in uf.packages:
+                continue
             for prim in primary_idx.get((uf.library, pkg), []):
                 pk = (prim.library, prim.path)
                 if pk in needed and pk != key:

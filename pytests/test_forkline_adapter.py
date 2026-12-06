@@ -329,3 +329,204 @@ def test_session_defaults_to_file_mode_on_forkline(
 def test_live_cosim_tb_tbf_py_basic(tmp_path: Path) -> None:
     rc = main(["run", "tb_tbf_py_basic", "--sim", "forkline", "--workdir", str(tmp_path / "py_basic")])
     assert rc == 0
+
+
+@pytest.mark.skipif(not _forkline_ready(), reason=FORKLINE_MISSING)
+def test_live_forkline_wave_cover_cobertura_and_merge(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import xml.etree.ElementTree as ET
+
+    root = Path(__file__).resolve().parent.parent
+    env = dict(os.environ, PYTHONPATH=str(root / "py"))
+    for k in ("TBF_PROJECT_ROOT", "TBF_CONFIG_FILE", "TBF_WORKSPACE_ROOT"):
+        env.pop(k, None)
+
+    wd1 = tmp_path / "wd1"
+    wave_path = wd1 / "core.fst"
+    cob_path = wd1 / "cov1.xml"
+    p1 = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tbf",
+            "run",
+            "tb_tbf_core",
+            "--sim",
+            "forkline",
+            "--workdir",
+            str(wd1),
+            "--wave",
+            str(wave_path),
+            "--cobertura",
+            str(cob_path),
+            "--format",
+            "json",
+        ],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert p1.returncode == 0, p1.stdout + p1.stderr
+    assert wave_path.is_file() and wave_path.stat().st_size > 0
+    assert (wd1 / "tb_tbf_core.fcov.json").is_file()
+    assert cob_path.is_file()
+    s1 = json.loads(p1.stdout)
+    assert s1["artifacts"]["wave_file"] == str(wave_path.resolve())
+    assert s1["artifacts"]["cobertura"] == str(cob_path.resolve())
+    assert s1["code_coverage"]["branches_valid"] >= 1
+    assert ET.parse(cob_path).getroot().tag == "coverage"
+
+    wd2 = tmp_path / "wd2"
+    p2 = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tbf",
+            "run",
+            "tb_tbf_core",
+            "--sim",
+            "forkline",
+            "--workdir",
+            str(wd2),
+            "--cover",
+        ],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert p2.returncode == 0, p2.stdout + p2.stderr
+    assert (wd2 / "tb_tbf_core.fcov.json").is_file()
+
+    merged_db = tmp_path / "merged" / "all.fcov.json"
+    merged_xml = tmp_path / "merged" / "merged.xml"
+    pm = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tbf",
+            "verify",
+            "cover",
+            "--sim",
+            "forkline",
+            "--merge",
+            str(wd1),
+            str(wd2),
+            "-o",
+            str(merged_db),
+            "--cobertura",
+            str(merged_xml),
+            "--format",
+            "json",
+        ],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert pm.returncode == 0, pm.stdout + pm.stderr
+    assert merged_db.is_file()
+    assert merged_xml.is_file()
+    mdata = json.loads(pm.stdout)
+    assert mdata["sim"] == "forkline"
+    assert mdata["input_count"] == 2
+    assert mdata["summary"]["branches_valid"] >= 1
+
+
+def test_whatif_forkline_delegates_to_run_forkline_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tbf.forkline_native import ForklineNativeResult
+
+    seen: dict[str, object] = {}
+
+    def fake_why(tb: str, workdir: str | Path, **kwargs):
+        seen["tb"] = tb
+        seen["workdir"] = Path(workdir)
+        seen["kwargs"] = kwargs
+        return ForklineNativeResult(
+            subcommand="why",
+            argv=["forkline", "why", "--top", tb],
+            returncode=0,
+            payload={"proven": True, "root_cause": "dut.vhd:42", "trials": 3},
+            stdout="",
+            stderr="",
+        )
+
+    monkeypatch.setattr("tbf.forkline_native.run_forkline_why", fake_why)
+    rc = main(
+        [
+            "verify",
+            "whatif",
+            "tb_demo",
+            "--sim",
+            "forkline",
+            "--workdir",
+            str(tmp_path / "wi"),
+            "--format",
+            "json",
+        ]
+    )
+    assert rc == 0
+    assert seen["tb"] == "tb_demo"
+    data = json.loads(capsys.readouterr().out)
+    assert data["mode"] == "forkline_cow"
+    assert data["proven"] is True
+    assert data["sim"] == "forkline"
+    assert data["forkline"]["root_cause"] == "dut.vhd:42"
+
+
+def test_forkline_extra_libs_staging_and_whatif_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import subprocess
+    from tbf.forkline_native import ForklineNativeResult
+
+    binary = tmp_path / "forkline"
+    sim = ForklineSim(binary=str(binary))
+    wd = tmp_path / "wd"
+    pkg_old = tmp_path / "old_pkg.vhd"
+    pkg_old.write_text("package old_pkg is end;\n", encoding="utf-8")
+    pkg_new = tmp_path / "new_pkg.vhd"
+    pkg_new.write_text("package new_pkg is end;\n", encoding="utf-8")
+    tb = tmp_path / "tb.vhd"
+    tb.write_text("library my_lib;\nentity tb is end;\n", encoding="utf-8")
+
+    sim.stage_sources(str(wd), [], [str(tb)], extra_libs=[("my_lib", str(pkg_old))])
+    lib_dir = wd / "forkline-lib-my_lib"
+    assert (lib_dir / "old_pkg.vhd").is_file()
+    libs, _ = sim.stage_sources(str(wd), [], [str(tb)], extra_libs=[("my_lib", str(pkg_new))])
+    assert f"my_lib={lib_dir}" in libs
+    assert not (lib_dir / "old_pkg.vhd").exists()
+    assert (lib_dir / "new_pkg.vhd").is_file()
+
+    def fake_unproven(_tb: str, _workdir: str | Path, **_kwargs):
+        return ForklineNativeResult(
+            subcommand="why",
+            argv=["forkline", "why"],
+            returncode=1,
+            payload={"proven": False, "root_cause": "none"},
+            stdout="",
+            stderr="",
+        )
+
+    monkeypatch.setattr("tbf.forkline_native.run_forkline_why", fake_unproven)
+    rc_unp = main(["verify", "whatif", "tb_demo", "--sim", "forkline", "--workdir", str(tmp_path / "wu"), "--format", "json"])
+    assert rc_unp == 1
+    out_unp = json.loads(capsys.readouterr().out)
+    assert out_unp["proven"] is False
+
+    def fake_timeout(*_a, **_kw):
+        raise subprocess.TimeoutExpired(["forkline", "why"], 300)
+
+    monkeypatch.setattr("tbf.forkline_native.run_forkline_why", fake_timeout)
+    rc_to = main(["verify", "whatif", "tb_demo", "--sim", "forkline", "--workdir", str(tmp_path / "wt")])
+    assert rc_to == 2
+    assert "timed out" in capsys.readouterr().err
+
+

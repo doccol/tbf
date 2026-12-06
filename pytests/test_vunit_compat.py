@@ -1008,4 +1008,219 @@ def test_vunit_compat_real_fifo_bench(sim: str, tmp_path: Path) -> None:
     assert data["totals"]["checks"] >= 18
 
 
+@pytest.mark.parametrize("sim", ["nvc", "ghdl"])
+def test_vunit_compat_tb_path_and_output_path(sim: str, tmp_path: Path) -> None:
+    """`tb_path` generic and `tb_path(runner_cfg)`/`output_path(runner_cfg)` resolve real paths."""
+    _require_shim(sim)
+    tb_dir = tmp_path / "bench_loc"
+    tb_dir.mkdir(parents=True)
+    (tb_dir / "stim_val.txt").write_text("1234\n", encoding="utf-8")
+
+    # 1. Generic tb_path without default + qualified vunit_lib.run_pkg.tb_path/output_path
+    tb = tb_dir / "tb_vunit_paths.vhd"
+    tb.write_text(
+        """\
+library ieee;
+use ieee.std_logic_1164.all;
+use std.textio.all;
+library vunit_lib;
+context vunit_lib.vunit_context;
+
+entity tb_vunit_paths is
+  generic (
+    runner_cfg : string;
+    tb_path    : string
+  );
+end entity tb_vunit_paths;
+
+architecture sim of tb_vunit_paths is
+begin
+  main : process
+    file     f  : text;
+    variable st : file_open_status;
+    variable l  : line;
+    variable n  : integer := 0;
+    constant tp : string := vunit_lib.run_pkg.tb_path(runner_cfg);
+    constant op : string := output_path(runner_cfg);
+  begin
+    test_runner_setup(runner, runner_cfg);
+    check_equal(tp = tb_path, true, "runner_cfg tb_path matches generic");
+    check_equal(op /= "./", true, "output_path resolved to workdir");
+    file_open(st, f, tb_path & "stim_val.txt", read_mode);
+    check_equal(st = open_ok, true, "open via tb_path");
+    readline(f, l);
+    read(l, n);
+    file_close(f);
+    check_equal(n, 1234, "read value via tb_path");
+    test_runner_cleanup(runner);
+    wait;
+  end process main;
+end architecture sim;
+""",
+        encoding="utf-8",
+    )
+
+    work = tmp_path / "work_paths"
+    proc = run_tbf(
+        [
+            "run",
+            "tb_vunit_paths",
+            "--sim",
+            sim,
+            "--workdir",
+            str(work),
+            "--src",
+            str(tb),
+        ]
+    )
+    blob = proc.stdout + proc.stderr
+    assert proc.returncode == 0, blob
+    assert "RESULT=PASS" in blob
+    data = _load_summary(work, blob)
+    assert data["totals"]["failures"] == 0
+    assert data["totals"]["checks"] == 4
+
+    # 2. Unqualified tb_path(runner_cfg) with runner_cfg_default
+    tb2 = tb_dir / "tb_vunit_fn_paths.vhd"
+    tb2.write_text(
+        """\
+library ieee;
+use ieee.std_logic_1164.all;
+use std.textio.all;
+library vunit_lib;
+context vunit_lib.vunit_context;
+
+entity tb_vunit_fn_paths is
+  generic (runner_cfg : string := runner_cfg_default);
+end entity tb_vunit_fn_paths;
+
+architecture sim of tb_vunit_fn_paths is
+begin
+  main : process
+    file     f  : text;
+    variable st : file_open_status;
+    variable l  : line;
+    variable n  : integer := 0;
+  begin
+    test_runner_setup(runner, runner_cfg);
+    file_open(st, f, tb_path(runner_cfg) & "stim_val.txt", read_mode);
+    check_equal(st = open_ok, true, "open via tb_path(runner_cfg)");
+    readline(f, l);
+    read(l, n);
+    file_close(f);
+    check_equal(n, 1234, "read via tb_path(runner_cfg)");
+    test_runner_cleanup(runner);
+    wait;
+  end process main;
+end architecture sim;
+""",
+        encoding="utf-8",
+    )
+    proc2 = run_tbf(
+        [
+            "run",
+            "tb_vunit_fn_paths",
+            "--sim",
+            sim,
+            "--workdir",
+            str(tmp_path / "work_fn_paths"),
+            "--src",
+            str(tb2),
+        ]
+    )
+    assert proc2.returncode == 0, proc2.stdout + proc2.stderr
+    assert "RESULT=PASS" in proc2.stdout
+
+
+@pytest.mark.parametrize("sim", ["nvc", "ghdl"])
+def test_vunit_compat_watchdog_resets_per_test(sim: str, tmp_path: Path) -> None:
+    """Multi-test suite exceeding 1x watchdog total passes when each run() is under budget."""
+    _require_shim(sim)
+    pass_tb = """\
+library vunit_lib;
+context vunit_lib.vunit_context;
+
+entity tb_vunit_wd_multi_ok is
+  generic (runner_cfg : string := runner_cfg_default);
+end entity tb_vunit_wd_multi_ok;
+
+architecture sim of tb_vunit_wd_multi_ok is
+begin
+  main : process
+  begin
+    test_runner_setup(runner, runner_cfg);
+    while test_suite loop
+      if run("t1") then
+        wait for 2 ms;
+        check_equal(1, 1, "t1 ok");
+      elsif run("t2") then
+        wait for 2 ms;
+        check_equal(2, 2, "t2 ok");
+      elsif run("t3") then
+        wait for 2 ms;
+        check_equal(3, 3, "t3 ok");
+      end if;
+    end loop;
+    test_runner_cleanup(runner);
+    wait;
+  end process main;
+
+  test_runner_watchdog(runner, 3 ms);
+end architecture sim;
+"""
+    ok_dir = tmp_path / "ok"
+    ok_dir.mkdir(parents=True)
+    code, blob, work = _run_bench(sim, ok_dir, "tb_vunit_wd_multi_ok", pass_tb)
+    assert code == 0, blob
+    assert "RESULT=PASS" in blob
+    assert _TIMEOUT_MARK not in blob
+    data = _load_summary(work, blob)
+    assert len(data["tests"]) == 3
+    assert data["totals"]["failures"] == 0
+
+    hang_tb = """\
+library vunit_lib;
+context vunit_lib.vunit_context;
+
+entity tb_vunit_wd_multi_hang is
+  generic (runner_cfg : string := runner_cfg_default);
+end entity tb_vunit_wd_multi_hang;
+
+architecture sim of tb_vunit_wd_multi_hang is
+begin
+  main : process
+  begin
+    test_runner_setup(runner, runner_cfg);
+    while test_suite loop
+      if run("t1") then
+        wait for 2 ms;
+        check_equal(1, 1, "t1 ok");
+      elsif run("t2_hang") then
+        wait for 10 ms;
+        check_equal(2, 2, "should not reach");
+      end if;
+    end loop;
+    test_runner_cleanup(runner);
+    wait;
+  end process main;
+
+  test_runner_watchdog(runner, 3 ms);
+end architecture sim;
+"""
+    hang_dir = tmp_path / "hang"
+    hang_dir.mkdir(parents=True)
+    code_h, blob_h, _work_h = _run_bench(
+        sim,
+        hang_dir,
+        "tb_vunit_wd_multi_hang",
+        hang_tb,
+        "--stop-time",
+        "50ms",
+    )
+    assert code_h != 0, blob_h
+    assert "TBF FAIL" in blob_h
+    assert _TIMEOUT_MARK in blob_h
+
+
+
 

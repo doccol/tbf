@@ -51,8 +51,10 @@ library tbf   (src/; analysis order is src/manifest.txt, shared by
   tbf_i2c_pkg     I2C target BFM
   tbf_sig_pkg     lockstep window CRC, shared with dbg_sig_misr
   tbf_ep_* / tbf_evt_pkg / tbf_mon_pkg / tbf_reset_pkg / tbf_rig_pkg  flows and monitors
-  adapters/       optional, not in src/: tbf_osvvm_pkg, tbf_vunit_pkg, vunit_compat (vunit_lib stand-in; migration path)
-  (spec) tbf_json_pkg (mini JSON/CSV reader)
+  adapters/       optional, not in src/: tbf_osvvm_pkg, tbf_probe_pkg, tbf_vunit_pkg, vunit_compat (vunit_lib stand-in; migration path)
+  tbf_csv_pkg     RFC-4180-style CSV reader/writer
+  tbf_json_pkg    flat JSON object/array parser
+  tbf_gen_queue_pkg / tbf_dsp_pkg  generic typed queue and fixed-point/FFT DSP helpers
 py/tbf_vec.py     Python side of the vector file contract + golden generators
 ```
 
@@ -201,18 +203,18 @@ AXI-Stream, UART, SPI and I2C are sections 8 to 11. Shipped masters: Wishbone (`
   format, so heavy maths (NumPy, FFT, NN) is generated offline and checked inside the simulator with no
   runtime coupling. `data/fir_golden.bin` is produced by an independent pure-Python implementation, and
   the VHDL `tbf_fir` is checked against it.
-* *(spec)* `tbf_json_pkg`/`tbf_csv_pkg`: mini reader for flat JSON arrays / CSV with a fixed token
+* *(shipped)* `tbf_json_pkg`/`tbf_csv_pkg`: mini reader for flat JSON arrays / CSV with a fixed token
   scanner on `std.textio`; strings and maps via protected types with access types.
 
-### 3.6 probe integration *(shipped: no VHDL dependency, tested on the fork; spec: tighter hooks)*
+### 3.6 probe integration *(shipped: no VHDL dependency, tested on the fork; spec: tighter VHPI hooks)*
 
 * Core has **no** probe dependency, so it runs identically on Questa and stock simulators.
 * On fork NVC (`+probe-waveonerror`), because `tbf` stops at the first failure with an `error` report,
   `nvc -r --wave=fail.fst --wave-on-error=20us` leaves the failure window in `fail.fst`.
   `probe run-nvc` / `probe triage` use the same path. `tbf_summary.json` sits next to it.
-* *(spec)* `tbf_probe_pkg`, compiled only when library `probe` exists: on failure calls `p_dump_tree`,
-  a driver trace for the failing signal path (fork driver query, not yet checked against tbf), and adds the probe artefact paths
-  to the JSON. Kept out of the core so that the core stays portable.
+* `adapters/tbf_probe_pkg.vhd` *(shipped)* emits lightweight `TBF PROBE MARK` / `TBF PROBE SIGNAL`
+  log markers with no `probe` library dependency. Tighter VHPI/probe-linked hooks (calling `p_dump_tree`,
+  driver traces for the failing signal path, and probe artefact paths) remain *(spec)* and out of `src/`.
 
 ## 4. Simulator compatibility notes
 
@@ -250,7 +252,7 @@ wishbone, and `byte_fifo` with producer/consumer processes and a scoreboard. Mut
 
 The current bench list and deliberate-fail generics are the arrays in `run_all.sh` (see `run_all.sh`; this section does not restate a count). `lib/timer/tb/tb_tbf_timer_ctrl.vhd` and `lib/eth/tb/tb_tbf_udp_cap_rle.vhd` live in the host tree, not in this checkout. `pytests/test_migrated_timer.py` and `pytests/test_migrated_rle.py` cover them on the host gate.
 
-Questa results are in [QUESTA.md](../simulators/QUESTA.md). There is still no `tbf_probe_pkg`. The OSVVM adapter and the VUnit migration stand-in are optional and live under `adapters/`.
+Questa results are in [QUESTA.md](../simulators/QUESTA.md). The optional adapters (`tbf_osvvm_pkg`, `tbf_probe_pkg`, `tbf_vunit_pkg`, and the VUnit migration stand-in) live under `adapters/`, leaving core `src/` probe-free.
 
 probe on the fork: `probe run-nvc` compiles and runs the tbf testbenches unchanged (tbf flattened into library
 `work`), the failure stops the run at the failing check, and `nvc -r --wave=fail.fst --wave-on-error=20us`
@@ -261,7 +263,7 @@ leaves an FST whose last timestamp is the failure time (1026 ns for the timer fa
 
 Shipped on `main` through `d6d2fba`: JUnit output (`--junit-xml`); the `vunit_lib` stand-in (`test_suite` / `run` / `check` / `check_equal`); `tbf gen shadow`; the cross-simulator verdict gate (`tbf verify xsim`); per-test isolation, `-k` filters, and `--list-tests`; automatic compile ordering; elaboration cache, verdict memo, and `--affected-since`; bus drivers for Wishbone, AXI-Stream, AXI-Lite, APB, Avalon-MM, UART, SPI, and I2C; monitors for Wishbone, AXI-Lite, and AXI-Stream; `tbf gen tb` and `--regs`; `--wave` / `--gui`; Questa Starter single-session support. Also shipped: `verify` modes (fuzz, shrink, fault, metamorphic, bisect), Python cosim, HIL, lockstep, and compact LLM output.
 
-Still *(spec)*, and not in `src/`: `tbf_probe_pkg`. (CSV/JSON readers, DSP/NN helpers, and the generic typed queue shipped in `tbf_csv_pkg`, `tbf_json_pkg`, `tbf_dsp_pkg`, and `tbf_gen_queue_pkg`.)
+Still *(spec)*, and not in `src/`: VHPI-linked `probe` driver/tree hooks (lightweight log-marker adapter `adapters/tbf_probe_pkg.vhd`, CSV/JSON readers, DSP/NN helpers, and the generic typed queue shipped in `adapters/tbf_probe_pkg.vhd`, `tbf_csv_pkg`, `tbf_json_pkg`, `tbf_dsp_pkg`, and `tbf_gen_queue_pkg`).
 
 ## Next phase
 

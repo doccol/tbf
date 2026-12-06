@@ -35,7 +35,7 @@ tbf run tb_my_unit --isolate-tests -j 8
   - `run_pkg` (`runner`, `runner_cfg_default`, `test_runner_setup`, `test_runner_cleanup`, `while test_suite` / `run("...")`, `test_runner_watchdog`), `check_pkg` (`check`, `check_true`, `check_false`, `check_equal`, `check_relation`, `check_match`), and `logging_pkg`.
   - `data_types_context` (`queue_pkg`, `integer_array_pkg`) and `memory_pkg` (`new_memory`, `allocate`, `write_byte`/`word`, `read_byte`/`word`, permissions, expected-write checks).
   - `vunit_vc_context` (`com_pkg`, `axi_stream_pkg`, `bus_master_pkg`, and drop-in entity VCs `axi_stream_master`, `axi_stream_slave`, `axi_lite_master`, `wishbone_master`).
-- **Measured conformance**: See [CONFORMANCE.md](../reference/CONFORMANCE.md#fpga-library-vunit-conformance-report) (65 / 80 pure-VUnit benches in `fpga-library` pass unchanged on NVC).
+- **Measured conformance**: See [CONFORMANCE.md](../reference/CONFORMANCE.md#fpga-library-vunit-conformance-report) (77 / 82 pure-VUnit benches in `fpga-library` pass unchanged on NVC; 82 / 82 with `.tbf.yaml`).
 
 ---
 

@@ -27,15 +27,18 @@ pytest_plugins = [] if _has_entry_point() else ["tbf_cosim.pytest_plugin"]
 
 # A TBF_PROJECT_ROOT set in the parent shell would point every test at some
 # other project. Tests that need it set it themselves (monkeypatch.setenv).
-_LEAKY_ENV = ("TBF_PROJECT_ROOT",)
+_LEAKY_ENV = ("TBF_PROJECT_ROOT", "TBF_CONFIG_FILE", "TBF_WORKSPACE_ROOT", "TBF_OSVVM_DIR", "TBF_FORKLINE_WAVE_ON_ERROR", "TBF_SMT_SOLVER")
 # Not popped at import: a nested pytest run (test_questa_wave_path) sets it on
 # purpose so collection sees a host tree. Each test still starts without it.
 
 
 @pytest.fixture(autouse=True)
 def _isolate_tbf_env(monkeypatch):
+    from tbf_cosim.sims import set_hal_kind
+
     for name in _LEAKY_ENV:
         monkeypatch.delenv(name, raising=False)
+    set_hal_kind("portable")
     # On Windows a child cmd/powershell/git needs ComSpec/SystemRoot; restore
     # them when a stripped environment (e.g. a .bat gate) dropped them.
     if os.name == "nt":
@@ -43,7 +46,10 @@ def _isolate_tbf_env(monkeypatch):
         monkeypatch.setenv("SystemRoot", root)
         if not os.environ.get("ComSpec"):
             monkeypatch.setenv("ComSpec", os.path.join(root, "System32", "cmd.exe"))
-    yield
+    try:
+        yield
+    finally:
+        set_hal_kind("portable")
 
 
 # Tests that need files only the host project (fpga-library) has: project rigs

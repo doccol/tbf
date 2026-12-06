@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tbf-vhdl"
-version = "1.2.0"
+version = "1.3.0"
 description = "Zero-config VHDL-2008 verification framework with Python CLI and co-simulation"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -99,6 +99,11 @@ include = ["tbf*", "tbf_cosim*", "tbf_flow*"]
   "adapters/vunit_compat/vc_entities.vhd",
   "adapters/vunit_compat/vunit_context.vhd",
 ]
+"share/tbf/adapters" = [
+  "adapters/tbf_osvvm_pkg.vhd",
+  "adapters/tbf_probe_pkg.vhd",
+  "adapters/tbf_vunit_pkg.vhd",
+]
 "share/tbf/data" = [
   "data/dft_mag_q.bin",
   "data/fir_golden.bin",
@@ -111,3 +116,7 @@ include = ["tbf*", "tbf_cosim*", "tbf_flow*"]
   "data/tbv2_i32_frames.bin",
   "data/tbv2_i8.bin",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["pytests"]
+

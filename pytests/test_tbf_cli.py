@@ -659,6 +659,26 @@ def test_no_cache_does_not_leave_stale_elab_key(sim, tmp_path):
     assert failed_again.returncode == 1, failed_again.stdout + failed_again.stderr
     assert "tbf: FAIL tb_tbf_core" in failed_again.stdout
 
+
+@pytest.mark.parametrize("sim", sim_params())
+def test_no_cache_does_not_poison_cached_rerun(sim, tmp_path):
+    """--no-cache writes a local tbf library in workdir; a cached rerun must still pass."""
+    _skip_missing(sim)
+    wd = tmp_path / "wd"
+    first = _run_tbf(["run", "tb_tbf_core", "--sim", sim, "--workdir", str(wd)])
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert "tbf: PASS tb_tbf_core" in first.stdout
+
+    nocache = _run_tbf(["run", "tb_tbf_core", "--sim", sim, "--no-cache", "--workdir", str(wd)])
+    assert nocache.returncode == 0, nocache.stdout + nocache.stderr
+
+    cached = _run_tbf(["run", "tb_tbf_core", "--sim", sim, "--workdir", str(wd)])
+    combined = cached.stdout + cached.stderr
+    assert cached.returncode == 0, combined
+    assert "cache=hit" in cached.stdout, combined
+    assert "tbf: PASS tb_tbf_core" in cached.stdout, combined
+    assert "obsoleted" not in combined, combined
+
 def test_ensure_elab_retries_os_replace(tmp_path, monkeypatch):
     """Windows can raise Access is denied when renaming a work dir NVC just wrote.
 

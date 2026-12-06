@@ -86,6 +86,7 @@ package body run_pkg is
     procedure mark_setup;
     impure function setup_done return boolean;
     impure function saw_run return boolean;
+    impure function test_start_time return time;
     impure function suite_continue return boolean;
     impure function classify(name : string) return t_run_action;
   end protected t_shim_state;
@@ -99,18 +100,20 @@ package body run_pkg is
       nxt : t_name_ptr;
     end record;
 
-    variable v_setup  : boolean := false;
-    variable v_saw    : boolean := false;
-    variable v_phase  : t_phase := ph_idle;
-    variable v_head   : t_name_ptr := null;
-    variable v_tail   : t_name_ptr := null;
-    variable v_n      : natural := 0;
-    variable v_idx    : natural := 0;
-    variable v_calls  : natural := 0;
+    variable v_setup      : boolean := false;
+    variable v_saw        : boolean := false;
+    variable v_phase      : t_phase := ph_idle;
+    variable v_head       : t_name_ptr := null;
+    variable v_tail       : t_name_ptr := null;
+    variable v_n          : natural := 0;
+    variable v_idx        : natural := 0;
+    variable v_calls      : natural := 0;
+    variable v_test_start : time := 0 ns;
 
     procedure mark_setup is
     begin
       v_setup := true;
+      v_test_start := now;
     end procedure mark_setup;
 
     impure function setup_done return boolean is
@@ -122,6 +125,11 @@ package body run_pkg is
     begin
       return v_saw;
     end function saw_run;
+
+    impure function test_start_time return time is
+    begin
+      return v_test_start;
+    end function test_start_time;
 
     procedure remember(name : string) is
       variable p    : t_name_ptr;
@@ -205,15 +213,166 @@ package body run_pkg is
         return run_record;
       elsif v_phase = ph_exec then
         if active_is(name) then
+          v_test_start := now;
           return run_execute;
         end if;
         return run_skip;
       end if;
+      v_test_start := now;
       return run_execute;
     end function classify;
   end protected body t_shim_state;
 
   shared variable runner_state : t_shim_state;
+
+  function norm_str(s : string) return string is
+    variable r : string(1 to s'length);
+    variable p : integer := 1;
+  begin
+    for i in s'range loop
+      r(p) := s(i);
+      p := p + 1;
+    end loop;
+    return r;
+  end function norm_str;
+
+  function to_lower_str(s : string) return string is
+    variable n : string(1 to s'length) := norm_str(s);
+    variable r : string(1 to n'length);
+    variable c : character;
+  begin
+    for i in n'range loop
+      c := n(i);
+      if c >= 'A' and c <= 'Z' then
+        r(i) := character'val(character'pos(c) + 32);
+      else
+        r(i) := c;
+      end if;
+    end loop;
+    return r;
+  end function to_lower_str;
+
+  function trim_spaces(s : string) return string is
+    variable n  : string(1 to s'length) := norm_str(s);
+    variable lo : integer := 1;
+    variable hi : integer := n'length;
+  begin
+    if n'length = 0 then
+      return "";
+    end if;
+    while lo <= hi and (n(lo) = ' ' or n(lo) = ht) loop
+      lo := lo + 1;
+    end loop;
+    while hi >= lo and (n(hi) = ' ' or n(hi) = ht) loop
+      hi := hi - 1;
+    end loop;
+    if lo > hi then
+      return "";
+    end if;
+    return n(lo to hi);
+  end function trim_spaces;
+
+  function unescape_cfg(s : string) return string is
+    variable n   : string(1 to s'length) := norm_str(s);
+    variable buf : string(1 to s'length);
+    variable o   : natural := 0;
+    variable i   : integer := 1;
+  begin
+    while i <= n'length loop
+      if i < n'length and ((n(i) = ',' and n(i + 1) = ',') or (n(i) = ':' and n(i + 1) = ':')) then
+        o := o + 1;
+        buf(o) := n(i);
+        i := i + 2;
+      else
+        o := o + 1;
+        buf(o) := n(i);
+        i := i + 1;
+      end if;
+    end loop;
+    if o = 0 then
+      return "";
+    end if;
+    return buf(1 to o);
+  end function unescape_cfg;
+
+  function ensure_trailing_slash(s : string) return string is
+    variable n : string(1 to s'length) := norm_str(s);
+  begin
+    if n'length = 0 then
+      return "./";
+    end if;
+    if n(n'length) = '/' or n(n'length) = '\' then
+      return n;
+    end if;
+    return n & "/";
+  end function ensure_trailing_slash;
+
+  function nonempty_or(s : string; fallback : string) return string is
+  begin
+    if s'length > 0 then
+      return s;
+    end if;
+    return fallback;
+  end function nonempty_or;
+
+  function cfg_get(runner_cfg : string; key : string; fallback : string) return string is
+    constant target    : string := to_lower_str(trim_spaces(key));
+    variable cfg       : string(1 to runner_cfg'length) := norm_str(runner_cfg);
+    variable i         : integer := 1;
+    variable ent_start : integer := 1;
+    variable ent_end   : integer;
+    variable colon_pos : integer;
+    variable k         : integer;
+  begin
+    if cfg'length = 0 then
+      return fallback;
+    end if;
+    while ent_start <= cfg'length + 1 loop
+      i := ent_start;
+      ent_end := cfg'length;
+      while i <= cfg'length loop
+        if cfg(i) = ',' then
+          if i < cfg'length and cfg(i + 1) = ',' then
+            i := i + 2;
+            next;
+          end if;
+          ent_end := i - 1;
+          exit;
+        end if;
+        i := i + 1;
+      end loop;
+
+      if ent_end >= ent_start then
+        colon_pos := 0;
+        k := ent_start;
+        while k <= ent_end loop
+          if cfg(k) = ':' then
+            if k < ent_end and cfg(k + 1) = ':' then
+              k := k + 2;
+              next;
+            end if;
+            colon_pos := k;
+            exit;
+          end if;
+          k := k + 1;
+        end loop;
+        if colon_pos > ent_start then
+          if to_lower_str(trim_spaces(unescape_cfg(cfg(ent_start to colon_pos - 1)))) = target then
+            return nonempty_or(
+              trim_spaces(unescape_cfg(cfg(colon_pos + 1 to ent_end))),
+              fallback
+            );
+          end if;
+        end if;
+      end if;
+
+      if ent_end = cfg'length then
+        exit;
+      end if;
+      ent_start := ent_end + 2;
+    end loop;
+    return fallback;
+  end function cfg_get;
 
   procedure test_runner_setup(
     signal runner : inout runner_t;
@@ -247,18 +406,26 @@ package body run_pkg is
     constant timeout : in time;
     constant do_runner_cleanup : boolean := true
   ) is
+    variable v_rem : time;
   begin
-    -- Concurrent call: one wait, then the implicit suspend-forever.
-    -- A phase event that is not cleanup/exit (setup) leaves the timeout
-    -- running. Cleanup ends the sim via tbf_finish before this resumes
-    -- when the bench finishes in time.
-    wait until runner.phase = runner_phase_cleanup
-            or runner.phase = runner_phase_exit
-            for timeout;
-    if runner.phase = runner_phase_cleanup
-       or runner.phase = runner_phase_exit then
-      return;
-    end if;
+    -- Concurrent call: tracks remaining budget relative to the active run()
+    -- start time so multi-test benches receive up to ``timeout`` per test.
+    loop
+      v_rem := timeout - (now - runner_state.test_start_time);
+      if v_rem <= 0 ns then
+        exit;
+      end if;
+      wait until runner.phase = runner_phase_cleanup
+              or runner.phase = runner_phase_exit
+              for v_rem;
+      if runner.phase = runner_phase_cleanup
+         or runner.phase = runner_phase_exit then
+        return;
+      end if;
+      if now - runner_state.test_start_time >= timeout then
+        exit;
+      end if;
+    end loop;
     tbf_fail("Test runner timeout after " & time'image(timeout) & ".");
     -- tbf_fail already finishes when stop_on_fail is set. If the sim is
     -- still running, finish so the timeout is a non-zero exit.
@@ -282,17 +449,17 @@ package body run_pkg is
 
   function output_path(runner_cfg : string) return string is
   begin
-    return "./";
+    return ensure_trailing_slash(cfg_get(runner_cfg, "output path", "./"));
   end function output_path;
 
   function tb_path(runner_cfg : string) return string is
   begin
-    return "./";
+    return ensure_trailing_slash(cfg_get(runner_cfg, "tb path", "./"));
   end function tb_path;
 
   function active_python_runner(runner_cfg : string) return boolean is
   begin
-    return false;
+    return to_lower_str(cfg_get(runner_cfg, "active python runner", "false")) = "true";
   end function active_python_runner;
 
 end package body run_pkg;

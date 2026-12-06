@@ -241,6 +241,11 @@ def _spec_for(signal: str, value: str, spec: str | None) -> str:
 
 def cmd_fault(args) -> int:
     """CLI entry for ``tbf fault`` and ``tbf mutate``."""
+    if getattr(args, "sim", None) == "forkline":
+        from .commands.forkline_cmds import cmd_forkline_fault
+
+        return cmd_forkline_fault(args)
+
     from tbf_cosim.sims import tbf_lib_dir
 
     if getattr(args, "campaign", False):

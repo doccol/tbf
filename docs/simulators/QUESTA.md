@@ -128,7 +128,7 @@ deleted). `set TBF_PY_ONLY=1` first runs only the Python co-sim part. Results:
   `tbf_watchdog`, and records as Wishbone buses all compile and run cleanly.
 - A pure function result that is only assigned (`sink := f_slv_of(...)`) was
   removed by the optimiser; keep side-effecting helpers as procedures.
-- Generic packages (the typed queue, still spec-only) have not been run on
+- Generic packages (e.g. `tbf_gen_queue_pkg`) have not been run on
   Questa; the core avoids them.
 - No SystemVerilog `randomize` / `randcase`: Questa Altera Starter has no
   `svverification` license. Constrained random stays VHDL-only

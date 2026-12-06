@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import subprocess
 import time
 import uuid
 from pathlib import Path
+from typing import Callable, Sequence
 
 from tbf_cosim.sims import Sim, default_tbf_sources, get_sim, repo_root, tbf_lib_dir, hal_body_rel
 
@@ -15,7 +17,10 @@ from tbf._common import move_aside as _move_aside
 
 __all__ = [
     "CompileCacheError",
+    "clear_local_tbf_lib",
+    "ensure_ext_lib",
     "ensure_lib",
+    "ext_lib_key",
     "lib_key",
     "sim_version",
     "elab_key",
@@ -181,6 +186,35 @@ def _analyse_tbf(adapter: Sim, sources: list[str]) -> list[list[str]]:
     raise ValueError(f"no tbf library cache for simulator {adapter.name!r}")
 
 
+def _replace_cache_dir(
+    tmp: Path,
+    dest: Path,
+    is_complete: Callable[[Path], bool],
+    *,
+    label: str,
+) -> tuple[Path, bool]:
+    last_exc: OSError | None = None
+    for _attempt in range(10):
+        if is_complete(dest):
+            _move_aside(tmp)
+            return dest, True
+        if dest.exists():
+            try:
+                _move_aside(dest)
+            except OSError as exc:
+                last_exc = exc
+                time.sleep(0.05)
+                continue
+        try:
+            os.replace(tmp, dest)
+            return dest, False
+        except OSError as exc:
+            last_exc = exc
+            time.sleep(0.05)
+    _move_aside(tmp)
+    raise RuntimeError(f"{label}: cannot replace {tmp} -> {dest}: {last_exc}") from last_exc
+
+
 def ensure_lib(sim: Sim | str, root: Path | str) -> Path:
     """Return the cached ``tbf`` library directory, building it once.
 
@@ -198,25 +232,117 @@ def ensure_lib(sim: Sim | str, root: Path | str) -> Path:
     tmp.mkdir(parents=True, exist_ok=True)
     env = adapter.env(str(tmp))
     sources = default_tbf_sources(hal=None)
-    for cmd in _analyse_tbf(adapter, sources):
-        proc = subprocess.run(
-            cmd,
-            cwd=str(tmp),
-            env=env,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"tbf library analyse failed ({proc.returncode}): {' '.join(cmd)}")
-    (tmp / ".ok").write_text(key + "\n", encoding="utf-8")
-    if (dest / ".ok").is_file():
-        return dest
     try:
-        os.replace(tmp, dest)
-    except OSError:
-        if (dest / ".ok").is_file():
-            return dest
+        for cmd in _analyse_tbf(adapter, sources):
+            proc = subprocess.run(
+                cmd,
+                cwd=str(tmp),
+                env=env,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"tbf library analyse failed ({proc.returncode}): {' '.join(cmd)}")
+        (tmp / ".ok").write_text(key + "\n", encoding="utf-8")
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
         raise
-    return dest
+    resolved, _hit = _replace_cache_dir(
+        tmp,
+        dest,
+        lambda d: (d / ".ok").is_file(),
+        label="tbf library cache failed",
+    )
+    return resolved
+
+
+def _analyse_ext_lib(adapter: Sim, lib_name: str, sources: Sequence[str | Path]) -> list[list[str]]:
+    binary = adapter.binary
+    srcs = [str(Path(s).resolve()) for s in sources]
+    if adapter.name == "ghdl":
+        return [[binary, "-a", "--std=08", "-frelaxed", f"--work={lib_name}", "-P.", src] for src in srcs]
+    if adapter.name in ("nvc", "fork"):
+        return [[binary, "--std=2008", f"--work={lib_name}:{lib_name}", "-L", ".", "-a", "--relaxed", src] for src in srcs]
+    if adapter.name == "questa":
+        vlib, vmap, vcom = adapter._tool("vlib"), adapter._tool("vmap"), adapter._tool("vcom")
+        cmds = [
+            [vmap, "-c"],
+            [vlib, lib_name],
+            [vmap, lib_name, lib_name],
+        ]
+        cmds.extend([vcom, "-2008", "-work", lib_name, src] for src in srcs)
+        return cmds
+    raise ValueError(f"no external library cache for simulator {adapter.name!r}")
+
+
+def _ext_lib_complete(adapter: Sim, dest: Path, lib_name: str) -> bool:
+    if adapter.name == "ghdl":
+        return (dest / f"{lib_name}-obj08.cf").is_file()
+    if adapter.name in ("nvc", "fork"):
+        return (dest / lib_name / "_NVC_LIB").is_file()
+    if adapter.name == "questa":
+        return (dest / lib_name).is_dir()
+    return False
+
+
+def ext_lib_key(sim: Sim | str, lib_name: str, sources: Sequence[str | Path]) -> str:
+    """sha256 over simulator, version, library name, and ordered source bytes."""
+    adapter = _as_sim(sim)
+    lib = lib_name.strip().lower()
+    digest = hashlib.sha256()
+    digest.update(adapter.name.encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(str(adapter.binary).encode("utf-8"))
+    digest.update(b"\0")
+    if adapter.name == "ghdl":
+        digest.update(os.environ.get("GHDL_BACKEND", "").encode("utf-8"))
+        digest.update(b"\0")
+    digest.update(sim_version(adapter).encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(lib.encode("utf-8"))
+    digest.update(b"\0")
+    for src in sources:
+        path = Path(src)
+        digest.update(path.name.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def ensure_ext_lib(
+    sim: Sim | str,
+    root: Path | str,
+    lib_name: str,
+    sources: Sequence[str | Path],
+) -> Path:
+    """Build or reuse a cached compiled VHDL library (e.g. ``osvvm``)."""
+    adapter = _as_sim(sim)
+    lib = lib_name.strip().lower()
+    key = ext_lib_key(adapter, lib, sources)
+    dest = Path(root) / "build" / "tbf-cache" / adapter.name / f"{lib}-{key[:16]}"
+    if (dest / ".ok").is_file() and _ext_lib_complete(adapter, dest, lib):
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{lib}-{key[:16]}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    tmp.mkdir(parents=True, exist_ok=True)
+    env = adapter.env(str(tmp))
+    try:
+        for cmd in _analyse_ext_lib(adapter, lib, sources):
+            proc = subprocess.run(cmd, cwd=str(tmp), env=env, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                detail = (proc.stdout or "") + (proc.stderr or "")
+                raise CompileCacheError(cmd, proc.returncode, detail)
+        (tmp / ".ok").write_text(key + "\n", encoding="utf-8")
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    resolved, _hit = _replace_cache_dir(
+        tmp,
+        dest,
+        lambda d: (d / ".ok").is_file() and _ext_lib_complete(adapter, d, lib),
+        label=f"tbf {lib} cache failed",
+    )
+    return resolved
 
 
 def elab_key(
@@ -227,6 +353,8 @@ def elab_key(
     *,
     lib_digest: str | None = None,
     extra_libs: list[tuple[str, str]] | None = None,
+    extra_lib_dirs: list[tuple[str, Path]] | None = None,
+    cover_spec: str | None = None,
 ) -> str:
     """sha256 over simulator, version, HAL, tbf lib key, top, generics, and sources."""
     adapter = _as_sim(sim)
@@ -243,10 +371,25 @@ def elab_key(
     digest.update(b"\0")
     digest.update(str(getattr(adapter, "cover", "") or "").encode("utf-8"))
     digest.update(b"\0")
+    spec_path = cover_spec if cover_spec is not None else str(getattr(adapter, "cover_spec", "") or "")
+    if spec_path:
+        digest.update(Path(spec_path).name.encode("utf-8"))
+        digest.update(b"\0")
+        p_spec = Path(spec_path)
+        if p_spec.is_file():
+            digest.update(p_spec.read_bytes())
+        digest.update(b"\0")
     for name in sorted((generics or {})):
         digest.update(str(name).encode("utf-8"))
         digest.update(b"=")
         digest.update(str((generics or {})[name]).encode("utf-8"))
+        digest.update(b"\0")
+    for lib_name, lib_dir_path in extra_lib_dirs or []:
+        digest.update(f"extdir:{lib_name}:{lib_dir_path}".encode("utf-8"))
+        digest.update(b"\0")
+        ok_marker = Path(lib_dir_path) / ".ok"
+        if ok_marker.is_file():
+            digest.update(ok_marker.read_bytes())
         digest.update(b"\0")
     for lib_name, src in extra_libs or []:
         path = Path(src)
@@ -314,6 +457,7 @@ def ensure_elab(
     compile_cmds_for: object,
     *,
     extra_libs: list[tuple[str, str]] | None = None,
+    extra_lib_dirs: list[tuple[str, Path]] | None = None,
 ) -> tuple[Path, bool]:
     """Return ``(elab_dir, hit)``. Analyse and elaborate into a cache directory.
 
@@ -321,7 +465,14 @@ def ensure_elab(
     for that working directory (no run command).
     """
     adapter = _as_sim(sim)
-    key = elab_key(adapter, sources, top, generics, extra_libs=extra_libs)
+    key = elab_key(
+        adapter,
+        sources,
+        top,
+        generics,
+        extra_libs=extra_libs,
+        extra_lib_dirs=extra_lib_dirs,
+    )
     dest = elab_cache_dir(root, adapter, key)
     if (dest / ".ok").is_file() and _elab_complete(adapter, dest):
         return dest, True
@@ -329,33 +480,22 @@ def ensure_elab(
     tmp = dest.parent / f".{key[:16]}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     tmp.mkdir(parents=True, exist_ok=True)
     env = adapter.env(str(tmp))
-    for cmd in compile_cmds_for(tmp):
-        proc = subprocess.run(cmd, cwd=str(tmp), env=env, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            detail = (proc.stdout or "") + (proc.stderr or "")
-            raise CompileCacheError(cmd, proc.returncode, detail)
-    (tmp / ".ok").write_text(key + "\n", encoding="utf-8")
-    last_exc: OSError | None = None
-    for _attempt in range(10):
-        if (dest / ".ok").is_file() and _elab_complete(adapter, dest):
-            _move_aside(tmp)
-            return dest, True
-        if dest.exists():
-            try:
-                _move_aside(dest)
-            except OSError as exc:
-                last_exc = exc
-                time.sleep(0.05)
-                continue
-        try:
-            os.replace(tmp, dest)
-            return dest, False
-        except OSError as exc:
-            last_exc = exc
-            time.sleep(0.05)
-    raise RuntimeError(
-        f"tbf elab cache failed: cannot replace {tmp} -> {dest}: {last_exc}"
-    ) from last_exc
+    try:
+        for cmd in compile_cmds_for(tmp):
+            proc = subprocess.run(cmd, cwd=str(tmp), env=env, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                detail = (proc.stdout or "") + (proc.stderr or "")
+                raise CompileCacheError(cmd, proc.returncode, detail)
+        (tmp / ".ok").write_text(key + "\n", encoding="utf-8")
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return _replace_cache_dir(
+        tmp,
+        dest,
+        lambda d: (d / ".ok").is_file() and _elab_complete(adapter, d),
+        label="tbf elab cache failed",
+    )
 
 
 def _copy_tree(src: Path, dest: Path) -> None:
@@ -373,6 +513,26 @@ def _copy_tree(src: Path, dest: Path) -> None:
             os.utime(target, (st.st_atime, st.st_mtime))
 
 
+def clear_local_tbf_lib(workdir: Path, sim: Sim | str, *, cache_dir: Path | None = None) -> None:
+    """Move aside in-workdir ``tbf`` library artifacts left by ``--no-cache``.
+
+    ``--no-cache`` analyses ``library tbf`` directly into ``workdir``
+    (``tbf-obj08.cf`` for GHDL, ``workdir/tbf/`` for NVC/fork). On a later cached
+    run, GHDL searches ``.`` before ``-P<lib_dir>`` (and NVC searches ``-L .``
+    when ``extra_libs`` is present), so a newer in-workdir ``tbf`` library
+    shadows ``lib_dir`` and makes GHDL abort with ``obsoleted by package "tbf_pkg"``.
+    """
+    adapter = _as_sim(sim)
+    if adapter.name == "ghdl":
+        local_cf = workdir / "tbf-obj08.cf"
+        if local_cf.exists() and (cache_dir is None or not (cache_dir / "tbf-obj08.cf").exists()):
+            _move_aside(local_cf)
+    elif adapter.name in ("nvc", "fork"):
+        local_lib = workdir / "tbf"
+        if local_lib.exists() and (cache_dir is None or not (cache_dir / "tbf").exists()):
+            _move_aside(local_lib)
+
+
 def install_elab(cache_dir: Path, workdir: Path, sim: Sim | str) -> None:
     """Install a cached elaborated library into ``workdir`` for ``-r``.
 
@@ -383,6 +543,7 @@ def install_elab(cache_dir: Path, workdir: Path, sim: Sim | str) -> None:
     """
     adapter = _as_sim(sim)
     workdir.mkdir(parents=True, exist_ok=True)
+    clear_local_tbf_lib(workdir, adapter, cache_dir=cache_dir)
     key = ""
     ok = cache_dir / ".ok"
     if ok.is_file():

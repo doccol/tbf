@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +12,8 @@ from typing import Any
 
 def cmd_gate(args: argparse.Namespace) -> int:
     """Default pass/fail gate: --repeat flake check + cross-sim verdict match."""
+    from tbf_cosim.sims import available_sims
+
     from ..cli import emit_format
     from ..xsim_gate import gate as xsim_gate
 
@@ -20,7 +21,7 @@ def cmd_gate(args: argparse.Namespace) -> int:
     repeat = max(1, int(getattr(args, "repeat", 2)))
     raw_sims = getattr(args, "sims", "auto") or "auto"
     if raw_sims == "auto":
-        sims = [s for s in ("ghdl", "nvc") if shutil.which(s)]
+        sims = list(available_sims().keys())
     else:
         sims = [s.strip() for s in raw_sims.split(",") if s.strip()]
 
@@ -89,7 +90,7 @@ def cmd_gate(args: argparse.Namespace) -> int:
 
     xsim_status = "single_sim"
     if len(summary_paths) >= 2:
-        xrc = xsim_gate(summary_paths, fmt="json")
+        xrc = xsim_gate(summary_paths, fmt="json", emit=False)
         xsim_ok = xrc == 0
         xsim_status = "match" if xsim_ok else "mismatch"
         if not xsim_ok:

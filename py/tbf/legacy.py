@@ -73,6 +73,10 @@ _CONT_LOC_RE = re.compile(
     r"\bFile:?\s*([^\s,]+)[,\s]+Line:?\s*(\d+)\b",
     re.IGNORECASE,
 )
+_NVC_AT_LOC_RE = re.compile(
+    r"\bat\s+(\S+?):(\d+)\s*$",
+    re.IGNORECASE,
+)
 
 # Generic GHDL / NVC runtime errors (bounds check, null access, etc.)
 _RUNTIME_ERR_RE = re.compile(
@@ -209,8 +213,12 @@ def parse_legacy_transcript(
             sev = m_nvc.group("sev").lower()
             t_ns = _to_ns(m_nvc.group("val"), m_nvc.group("unit"))
             what = "assert"
-            if i + 1 < len(raw_lines):
-                nxt = raw_lines[i + 1].strip()
+            for look in (i + 1, i + 2):
+                if look >= len(raw_lines):
+                    break
+                nxt = raw_lines[look].strip()
+                if not nxt:
+                    continue
                 if t_ns == 0:
                     mt = _CONT_TIME_RE.search(nxt)
                     if mt:
@@ -218,6 +226,11 @@ def parse_legacy_transcript(
                 ml = _CONT_LOC_RE.search(nxt)
                 if ml:
                     what = f"{Path(ml.group(1)).name}:{ml.group(2)}"
+                    break
+                at = _NVC_AT_LOC_RE.search(nxt)
+                if at:
+                    what = f"{Path(at.group(1).replace(chr(92), '/')).name}:{at.group(2)}"
+                    break
             last_ns = max(last_ns, t_ns)
             msg = m_nvc.group("msg").strip()
             if sev == "warning":

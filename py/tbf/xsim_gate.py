@@ -285,7 +285,7 @@ def _render(items: Sequence[Fingerprint], identical: bool) -> tuple[list[str], d
     return lines, data
 
 
-def gate(paths: Sequence[str | Path], *, fmt: str = "human") -> int:
+def gate(paths: Sequence[str | Path], *, fmt: str = "human", emit: bool = True) -> int:
     """Compare result sets. Returns 0 when they match, 1 on a mismatch, 2 on bad input."""
     if len(paths) < 2:
         print("tbf: xsim: need two or more result files or directories", file=sys.stderr)
@@ -300,5 +300,6 @@ def gate(paths: Sequence[str | Path], *, fmt: str = "human") -> int:
     base = loaded[0].comparable()
     identical = all(item.comparable() == base for item in loaded[1:])
     lines, data = _render(loaded, identical)
-    emit_format(fmt, lines, data)
+    if emit:
+        emit_format(fmt, lines, data)
     return 0 if identical else 1

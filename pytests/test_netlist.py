@@ -475,7 +475,7 @@ def test_quartus_netlist_timer_if_tools_present(sim: str, tmp_path: Path, monkey
 
 def test_quartus_sim_supported_excludes_ghdl():
     """Fail-before: the live Quartus test parametrized GHDL, and GHDL 6
-    on the laptop rejected ``fiftyfivenm_atoms.vhd`` with ``first
+    on Windows rejected ``fiftyfivenm_atoms.vhd`` with ``first
     declaration must be the VITAL attribute specification``. The Intel
     architecture declares signals before the ``VITAL_Level0`` attribute.
     Evidence: ``evidence/qnet-ghdl-cmds-log.txt``.

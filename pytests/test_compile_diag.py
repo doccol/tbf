@@ -484,3 +484,376 @@ def test_e2e_flow_and_workspace_surface_compile_errors(tmp_path: Path) -> None:
     assert p_ws_hum.returncode == 1
     assert "numeric_std" in p_ws_hum.stdout
     assert "compile.log" in p_ws_hum.stdout
+
+
+def test_parse_rust_panic_sim_crash_and_osvvm_hint() -> None:
+    from tbf.compile_diag import is_sim_crash_output
+
+    panic_two_line = (
+        "thread 'main' panicked at crates/forkline-hir/src/model.rs:163:20:\n"
+        "index out of bounds: the len is 176 but the index is 624\n"
+        "note: run with RUST_BACKTRACE=1 environment variable to display a backtrace\n"
+    )
+    assert is_sim_crash_output(panic_two_line) is True
+    rep = parse_compile_output(panic_two_line, sim="forkline", enrich=True)
+    assert rep.stage == "sim_crash"
+    assert rep.total_errors == 1
+    d = rep.diagnostics[0]
+    assert d.stage == "sim_crash"
+    assert d.severity == "fatal"
+    assert d.file == "crates/forkline-hir/src/model.rs"
+    assert d.line == 163
+    assert d.col == 20
+    assert "index out of bounds" in d.message
+    summary = rep.summary_line()
+    assert "crates/forkline-hir/src/model.rs:163:20:sim_crash:" in summary
+    assert "RUST_BACKTRACE" not in summary
+
+    card = format_card(
+        {
+            "totals": None,
+            "error": summary,
+            "compile_diagnostics": rep.to_dict(),
+        },
+        raw_log=panic_two_line,
+        tb="tb_tbf_cov",
+        sim="forkline",
+        wall_ms=350,
+    )
+    assert "sim_crash" in card
+    assert "crates/forkline-hir/src/model.rs:163" in card
+    assert "RUST_BACKTRACE" not in card
+
+    panic_with_tid = (
+        "thread 'forkline-main' (121326) panicked at crates/forkline-hir/src/model.rs:163:20:\n"
+        "index out of bounds: the len is 176 but the index is 624\n"
+        "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+    )
+    assert is_sim_crash_output(panic_with_tid) is True
+    rep_tid = parse_compile_output(panic_with_tid, sim="forkline", enrich=True)
+    assert rep_tid.stage == "sim_crash"
+    assert rep_tid.diagnostics[0].file == "crates/forkline-hir/src/model.rs"
+    assert rep_tid.diagnostics[0].line == 163
+    assert "index out of bounds" in rep_tid.diagnostics[0].message
+
+    panic_one_line = "thread 'worker' panicked at 'assertion failed: x == 0', src/sim.rs:99:5\n"
+    assert is_sim_crash_output(panic_one_line) is True
+    rep_old = parse_compile_output(panic_one_line, sim="forkline", enrich=False)
+    assert rep_old.diagnostics[0].file == "src/sim.rs"
+    assert rep_old.diagnostics[0].line == 99
+
+    segv_log = "fatal: Segmentation fault (SIGSEGV)\n"
+    assert is_sim_crash_output(segv_log) is True
+    rep_segv = parse_compile_output(segv_log, sim="nvc", enrich=False)
+    assert rep_segv.stage == "sim_crash"
+
+    bt_only = "some real failure reason\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+    rep_fb = parse_compile_output(bt_only, enrich=False)
+    assert rep_fb.diagnostics[0].message == "some real failure reason"
+
+    osvvm_err = "** Error: design unit NamePkg not found in library osvvm\n"
+    rep_ov = parse_compile_output(osvvm_err, sim="nvc", enrich=True)
+    assert any("TBF_OSVVM_DIR" in h for h in rep_ov.diagnostics[0].hints)
+
+    custom_lib_err = "** Error: cannot find library my_custom_ip\n"
+    rep_clib = parse_compile_output(custom_lib_err, sim="nvc", enrich=True)
+    assert any("libraries: {my_custom_ip:" in h for h in rep_clib.diagnostics[0].hints)
+
+
+def test_parse_forkline_inline_json_hints_and_llm_snippet(tmp_path: Path) -> None:
+    from tbf.commands.formatters import format_llm
+
+    vhd = tmp_path / "rtl" / "my_blk.vhd"
+    vhd.parent.mkdir(parents=True)
+    vhd.write_text(
+        "library ieee;\n"
+        "use ieee.std_logic_1164.all;\n"
+        "entity my_blk is\n"
+        "  port (clk : in std_logic; din : in std_logic_vector(7 downto 0); q : out std_logic_vector(3 downto 0));\n"
+        "end entity;\n"
+        "architecture rtl of my_blk is\n"
+        "begin\n"
+        "  q <= din\n"
+        "  x <= dinn;\n"
+        "end architecture;\n",
+        encoding="utf-8",
+    )
+
+    forkline_log = (
+        f"{vhd}:9:8: error[E_UNDECLARED]: undefined identifier 'dinn' in entity 'my_blk'\n"
+        f"{vhd}:8:3: error[E_WIDTH_MISMATCH]: width mismatch: target has 4 bits, source has 8 bits\n"
+        f"{vhd}:8:10: error[E_PARSE_EXPECT]: expected Semi, found KwEnd\n"
+    )
+    rep = parse_compile_output(forkline_log, sim="forkline", search_root=tmp_path, enrich=True)
+    assert rep.sim == "forkline"
+    assert rep.total_errors == 3
+    d0, d1, d2 = rep.diagnostics
+    assert d0.code == "E_UNDECLARED"
+    assert d0.file == str(vhd.resolve())
+    assert d0.line == 9
+    assert d0.col == 8
+    assert d0.snippet and any("9 |" in s for s in d0.snippet) and any("^" in s for s in d0.snippet)
+    assert any("din" in h.lower() for h in d0.hints)
+
+    assert d1.code == "E_WIDTH_MISMATCH"
+    assert any("resize" in h.lower() or "slice" in h.lower() for h in d1.hints)
+
+    assert d2.code == "E_PARSE_EXPECT"
+    assert any("semicolon" in h.lower() or "';'" in h for h in d2.hints)
+
+    json_diag_log = json.dumps(
+        {
+            "ok": False,
+            "diagnostics": [
+                {
+                    "file": str(vhd.relative_to(tmp_path)),
+                    "line": 9,
+                    "col": 8,
+                    "code": "E_UNDECLARED",
+                    "message": "undefined identifier 'dinn'",
+                }
+            ],
+        }
+    )
+    rep_j = parse_compile_output(json_diag_log, sim="forkline", search_root=tmp_path, enrich=True)
+    assert rep_j.total_errors == 1
+    assert rep_j.diagnostics[0].file == str(vhd.relative_to(tmp_path))
+    assert rep_j.diagnostics[0].code == "E_UNDECLARED"
+    assert rep_j.diagnostics[0].snippet and any("dinn" in s for s in rep_j.diagnostics[0].snippet)
+    assert any("din" in h.lower() for h in rep_j.diagnostics[0].hints)
+
+    summary = {
+        "tb": "tb_my_blk",
+        "sim": "forkline",
+        "totals": None,
+        "workdir": str(tmp_path / "wd"),
+        "error": rep.summary_line(),
+        "compile_diagnostics": rep.to_dict(),
+    }
+    llm_text = format_llm(summary, tb="tb_my_blk")
+    lines = llm_text.splitlines()
+    assert len(lines) <= 15
+    assert "[E_UNDECLARED]" in llm_text
+    assert "  src:" in llm_text
+
+
+def test_forkline_formal_psl_zero_props_returns_error(tmp_path: Path, monkeypatch, capsys) -> None:
+    from types import SimpleNamespace
+    from tbf.cli import main
+
+    dut = tmp_path / "psl_zero.vhd"
+    dut.write_text(
+        "library ieee;\nuse ieee.std_logic_1164.all;\n"
+        "entity psl_zero is port (clk : in std_logic); end entity;\n"
+        "architecture rtl of psl_zero is begin end architecture;\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr("tbf_cosim.sims.ForklineSim.available", lambda _self: True)
+    monkeypatch.setattr("tbf.forkline_native.find_smt_solver", lambda _pref=None: ("z3", "/usr/bin/z3"))
+    monkeypatch.setattr(
+        "tbf.forkline_native.run_forkline_formal",
+        lambda *_a, **_k: SimpleNamespace(
+            returncode=0,
+            stdout='{"status": "sat", "solver": "z3", "psl_props": 0}',
+            stderr="",
+            payload={"status": "sat", "solver": "z3", "psl_props": 0},
+        ),
+    )
+
+    rc_json = main(
+        [
+            "verify",
+            "formal",
+            str(dut),
+            "--sim",
+            "forkline",
+            "--psl",
+            "--src",
+            str(dut),
+            "--workdir",
+            str(tmp_path / "f_json"),
+            "--format",
+            "json",
+        ]
+    )
+    assert rc_json == 2
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["status"] == "ERROR"
+    assert doc["psl_props"] == 0
+    assert "psl_props=0" in doc["error"]
+
+    rc_llm = main(
+        [
+            "verify",
+            "formal",
+            str(dut),
+            "--sim",
+            "forkline",
+            "--psl",
+            "--src",
+            str(dut),
+            "--workdir",
+            str(tmp_path / "f_llm"),
+            "--format",
+            "llm",
+        ]
+    )
+    assert rc_llm == 2
+    out_llm = capsys.readouterr().out
+    assert "FORMAL ERROR" in out_llm
+    assert "psl_props=0" in out_llm
+
+
+@pytest.mark.skipif(shutil.which("forkline") is None, reason="forkline required")
+def test_live_forkline_cdc_compile_error_normalized(tmp_path: Path, capsys) -> None:
+    from tbf.cli import main
+
+    broken = tmp_path / "broken_cdc.vhd"
+    broken.write_text(
+        "library ieee;\n"
+        "use ieee.std_logic_1164.all;\n"
+        "entity broken_cdc is\n"
+        "  port (clk : in std_logic; q : out std_logic);\n"
+        "end entity;\n"
+        "architecture rtl of broken_cdc is\n"
+        "begin\n"
+        "  q <= missing_sig\n"
+        "end architecture;\n",
+        encoding="utf-8",
+    )
+
+    wd_j = tmp_path / "wd_j"
+    capsys.readouterr()
+    rc_j = main(
+        [
+            "verify",
+            "cdc",
+            "broken_cdc",
+            "--src",
+            str(broken),
+            "--workdir",
+            str(wd_j),
+            "--format",
+            "json",
+        ]
+    )
+    assert rc_j == 2
+    assert (wd_j / "tbf_compile_diag.json").is_file()
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["status"] == "ERROR"
+    diags = (doc.get("compile_diagnostics") or {}).get("diagnostics") or []
+    assert diags
+    assert diags[0].get("line") is not None
+    assert diags[0].get("file")
+
+    wd_l = tmp_path / "wd_l"
+    rc_l = main(
+        [
+            "verify",
+            "cdc",
+            "broken_cdc",
+            "--src",
+            str(broken),
+            "--workdir",
+            str(wd_l),
+            "--format",
+            "llm",
+        ]
+    )
+    assert rc_l == 2
+    llm_out = capsys.readouterr().out
+    lines = llm_out.strip().splitlines()
+    assert len(lines) <= 15
+    assert "broken_cdc.vhd:" in llm_out
+    assert "src:" in llm_out or "[hint:" in llm_out
+
+
+def test_forkline_emit_err_start_cwd_and_fuzz_llm_format(tmp_path: Path, monkeypatch, capsys) -> None:
+    from types import SimpleNamespace
+    from tbf.cli import main
+    from tbf.forkline_native import ForklineNativeResult, emit_forkline_compile_error
+
+    # 1. emit_forkline_compile_error uses start_cwd for relative paths and snippets
+    proj = tmp_path / "other_proj"
+    rtl_dir = proj / "rtl"
+    rtl_dir.mkdir(parents=True)
+    vhd = rtl_dir / "sub_mod.vhd"
+    vhd.write_text(
+        "library ieee;\nuse ieee.std_logic_1164.all;\nentity sub_mod is port (din : in std_logic); end entity;\n"
+        "architecture rtl of sub_mod is begin x <= dinn; end architecture;\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("tbf.forkline_native.ForklineSim.available", lambda _self: False)
+    res = ForklineNativeResult(
+        subcommand="cdc",
+        argv=["forkline", "cdc", "sub_mod"],
+        returncode=2,
+        payload=None,
+        stdout="",
+        stderr="rtl/sub_mod.vhd:4:39: error[E_UNDECLARED]: undefined identifier 'dinn'\n",
+    )
+    capsys.readouterr()
+    rc = emit_forkline_compile_error(
+        "cdc",
+        res,
+        format_name="llm",
+        workdir="out_err",
+        top="sub_mod",
+        src=["rtl/sub_mod.vhd"],
+        start_cwd=proj,
+    )
+    assert rc == 2
+    err_out = capsys.readouterr().out
+    assert "rtl/sub_mod.vhd:4:39:" in err_out
+    assert "did you mean 'din'" in err_out
+    assert "src:" in err_out
+    assert (proj / "out_err" / "tbf_compile_diag.json").is_file()
+
+    # 2. cmd_forkline_fuzz --format llm emits compact <= 12 line summary
+    repro = tmp_path / "repro_tb.vhd"
+    repro.write_text("entity repro_tb is end entity;\n", encoding="utf-8")
+    monkeypatch.setattr("tbf_cosim.sims.ForklineSim.available", lambda _self: True)
+    monkeypatch.setattr(
+        "tbf.forkline_native.run_forkline_fuzz",
+        lambda *_a, **_k: SimpleNamespace(
+            returncode=1,
+            stdout="{}",
+            stderr="",
+            payload={
+                "iterations": 12,
+                "findings_count": 1,
+                "findings": [{"kind": "assert_fail", "cycle": 4, "message": "assertion failure: both high"}],
+                "final_coverage": {"stmt_hit": 5, "stmt_total": 6, "br_hit": 3, "br_total": 4},
+                "repro_tb": str(repro),
+            },
+        ),
+    )
+    capsys.readouterr()
+    rc_fuzz = main(
+        [
+            "verify",
+            "fuzz",
+            "sub_mod",
+            "--sim",
+            "forkline",
+            "--src",
+            str(vhd),
+            "--workdir",
+            str(tmp_path / "fuzz_llm"),
+            "--format",
+            "llm",
+        ]
+    )
+    assert rc_fuzz == 1
+    fuzz_out = capsys.readouterr().out
+    fuzz_lines = fuzz_out.strip().splitlines()
+    assert len(fuzz_lines) <= 12
+    assert fuzz_lines[0].startswith("FUZZ FAIL top=sub_mod sim=forkline iters=12")
+    assert "repro_tb:" in fuzz_out
+    assert "next:" in fuzz_out
+    assert "artifact:" in fuzz_out
+
+
+
+

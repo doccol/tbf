@@ -64,6 +64,7 @@ Exit codes: 0 pass, 1 fail, 2 tool error.
 - [docs/guides/](docs/guides/): recipes and feature guides.
 - [docs/reference/](docs/reference/): command line, bench API, ABI, and conformance.
 - [docs/README.md](docs/README.md): every document, and who it is for.
+- [CHANGELOG.md](CHANGELOG.md): release history.
 
 ## Licence
 

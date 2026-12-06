@@ -133,12 +133,35 @@ def format_llm(data: dict, tb: str) -> str:
                 fpath = d.get("file")
                 lineno = d.get("line")
                 col = d.get("col")
-                loc = f"{fpath}:{lineno}:{col}" if (fpath and lineno and col) else (f"{fpath}:{lineno}" if (fpath and lineno) else (d.get("stage") or "compile"))
-                entry = f"- {loc}: {d.get('message') or ''}"
+                disp_f = ""
+                if fpath:
+                    p_f = Path(str(fpath))
+                    try:
+                        disp_f = p_f.resolve().relative_to(Path.cwd().resolve()).as_posix()
+                    except (OSError, ValueError):
+                        disp_f = p_f.name if not p_f.parent.name else f"{p_f.parent.name}/{p_f.name}"
+                loc = f"{disp_f}:{lineno}:{col}" if (disp_f and lineno and col) else (f"{disp_f}:{lineno}" if (disp_f and lineno) else (d.get("stage") or "compile"))
+                code = d.get("code")
+                msg = str(d.get("message") or "")
+                code_pfx = f"[{code}] " if (code and f"[{code}]" not in msg and f"({code})" not in msg) else ""
+                entry = f"- {loc}: {code_pfx}{msg}"
                 hints = d.get("hints") or []
                 if hints:
                     entry += f" [hint: {hints[0]}]"
                 shown.append(_clip(entry, 240))
+            if cd_diags:
+                snip = cd_diags[0].get("snippet") or []
+                if isinstance(snip, list) and snip:
+                    target_no = str(cd_diags[0].get("line") or "")
+                    picked = next(
+                        (
+                            str(s)
+                            for s in snip
+                            if target_no and str(s).lstrip().startswith(f"{target_no} |")
+                        ),
+                        str(snip[0]),
+                    )
+                    shown.append(f"  src: {_clip(picked, 120)}")
     fail_rows = shown or ["- (none)"]
     events = data.get("recent_events") if isinstance(data.get("recent_events"), list) else []
     recent: list[str] = []

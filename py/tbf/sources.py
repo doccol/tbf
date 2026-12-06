@@ -11,7 +11,7 @@ from pathlib import Path
 
 from tbf_cosim.sims import repo_root, tbf_lib_dir
 
-from .workspace import DagResolution, load_workspace_config, resolve_dag
+from .workspace import DagResolution, load_workspace_config, resolve_dag, scan_unit_file
 
 __all__ = ["tb_dag", "tb_sources"]
 
@@ -81,7 +81,8 @@ def tb_dag(tb: str, *, start_cwd: Path | None = None, lib: Path | None = None) -
     """Resolve ``tb`` (entity name or ``.vhd`` path) including custom libraries in ``.tbf.yaml``."""
     root = lib or tbf_lib_dir()
     ws = load_workspace_config(start_cwd)
-    if ws.has_custom_sources:
+    bc = ws.bench_config(tb)
+    if ws.has_custom_sources or (bc is not None and (bc.sources or bc.exclude)):
         dag = resolve_dag(tb, start_cwd=start_cwd, cfg=ws)
         if dag.found:
             return dag
@@ -89,6 +90,13 @@ def tb_dag(tb: str, *, start_cwd: Path | None = None, lib: Path | None = None) -
         from_sh = _run_sh_sources(tb, root)
         if from_sh is not None:
             return DagResolution(top=tb, work_sources=from_sh, lib_sources=[], found=True)
+        if not ws.has_custom_sources and not (bc is not None and (bc.sources or bc.exclude)) and ws.root.resolve() == root.resolve():
+            ex = (root / "examples" / f"{tb}.vhd").resolve()
+            if ex.is_file():
+                uf = scan_unit_file(ex)
+                tb_low = tb.lower()
+                if tb_low in uf.entities and tb_low in uf.architectures_of and not uf.deps and not uf.comp_refs:
+                    return DagResolution(top=tb, work_sources=[str(ex)], lib_sources=[], found=True)
     dag = resolve_dag(tb, start_cwd=start_cwd, cfg=ws)
     if dag.found:
         return dag

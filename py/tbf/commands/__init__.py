@@ -21,6 +21,22 @@ from .formatters import (
     _verdict,
     format_llm,
 )
+from .forkline_cmds import (
+    cmd_cdc,
+    cmd_chaos,
+    cmd_forkline_fault,
+    cmd_forkline_fuzz,
+)
+from .forkline_verify_cmds import (
+    cmd_close,
+    cmd_diff,
+    cmd_eq,
+    cmd_fix,
+    cmd_forkline_formal,
+    cmd_hw_replay,
+    cmd_mine,
+    cmd_slice,
+)
 from .gate import cmd_gate
 from .init import cmd_init
 from .junit_out import (
@@ -32,7 +48,8 @@ from .junit_out import (
     _load_junit_summary,
 )
 from .probe import cmd_probe
-from .watch import run_watch_loop
+from .signoff import cmd_signoff
+from .watch import _plan_next_runs, run_watch_loop
 from .wave import (
     _GUI_MARGIN_NS,
     _WAVE_FAIL_ONLY,
@@ -59,19 +76,34 @@ from .wave import (
     open_wave_gui,
     wave_path_for,
 )
+from .workspace_cmd import run_workspace_discover
 from .xsim import cmd_xsim
 
 __all__ = [
     "ViewerCommand",
     "build_viewer_command",
+    "cmd_cdc",
+    "cmd_chaos",
+    "cmd_close",
+    "cmd_diff",
+    "cmd_eq",
+    "cmd_fix",
+    "cmd_forkline_fault",
+    "cmd_forkline_formal",
+    "cmd_forkline_fuzz",
     "cmd_gate",
+    "cmd_hw_replay",
     "cmd_init",
+    "cmd_mine",
     "cmd_probe",
+    "cmd_signoff",
+    "cmd_slice",
     "cmd_xsim",
     "cone_signals",
     "format_llm",
     "gui_focus",
     "open_wave_gui",
     "run_watch_loop",
+    "run_workspace_discover",
     "wave_path_for",
 ]

@@ -41,14 +41,14 @@ Questa Starter allows one vsim session, so tbf serialises Questa (`-j1` for
 | `cosim` | Python co-simulation channel |
 | `env` | `sims`, `cache`, `sources`, `doctor` |
 
-**VUnit Compatibility & Bus BFMs**: `tbf` passes **65/80** real pure-VUnit benches in `fpga-library` unmodified on NVC ([CONFORMANCE.md](CONFORMANCE.md#fpga-library-vunit-conformance-report)). `adapters/vunit_compat/` provides `vunit_context`, `data_types_context`, `vunit_vc_context` (`run_pkg`, `check_pkg`, `logging_pkg`, `queue_pkg`, `integer_array_pkg`, `memory_pkg`, `com_pkg`, plus entity VCs `axi_stream_master`/`slave`, `axi_lite_master`, `wishbone_master`). Native VHDL BFMs include [src/tbf_axi4_slave_pkg.vhd](../../src/tbf_axi4_slave_pkg.vhd) with INCR/FIXED/WRAP bursts, narrow/unaligned `awsize`/`arsize` lanes, and out-of-order read responses (`ooo_mode`).
+**VUnit Compatibility & Bus BFMs**: `tbf` passes **77/82** real pure-VUnit benches in `fpga-library` unmodified on NVC (**82/82** with `.tbf.yaml` per-bench config; [CONFORMANCE.md](CONFORMANCE.md#fpga-library-vunit-conformance-report)). `adapters/vunit_compat/` provides `vunit_context`, `data_types_context`, `vunit_vc_context` (`run_pkg`, `check_pkg`, `logging_pkg`, `queue_pkg`, `integer_array_pkg`, `memory_pkg`, `com_pkg`, plus entity VCs `axi_stream_master`/`slave`, `axi_lite_master`, `wishbone_master`). Native VHDL BFMs include [src/tbf_axi4_slave_pkg.vhd](../../src/tbf_axi4_slave_pkg.vhd) with INCR/FIXED/WRAP bursts, narrow/unaligned `awsize`/`arsize` lanes, and out-of-order read responses (`ooo_mode`).
 
 ## Layout and use modes
 
 * `src/` VHDL packages (order in `src/manifest.txt`), `examples/` benches, `py/` Python (`tbf`, `tbf_flow`, `tbf_cosim`), `pytests/`, `docs/` (`start/`, `guides/` with `hardware/`, `reference/`, `simulators/`, `design/`; [README.md](../README.md)), `data/`, `questa/Run-TbfQuesta.bat`, `run.sh`, `run_all.sh`.
 * **Standalone** (this repo checked out on its own): the project root is the repo itself. `lib/<mod>/rtl/` holds small snapshots of fpga-library RTL (timer_ctrl, byte_fifo, async_fifo, wb_pkg, uart, spi, i2c, dbg_sig_misr, udp_cap_rle) so the example benches run. `build/` is written under the repo root.
 * **Host mode** (git submodule at `<host>/lib/tbf`, as in fpga-library): the project root is `<host>`, and the real `<host>/lib/<mod>/rtl` files are used; the fixtures here are ignored. `TBF_PROJECT_ROOT` overrides the detection.
-* **External workspace mode** (`.tbf.yaml` in any project directory): configure `sim:`, optional `stop_time:`, `sources:` globs, and custom `libraries:` mappings once; `tbf run <tb>` (or `tbf run path/to/tb.vhd`, `tbf run "tb_*"`, `tbf run --list`) automatically resolves the VHDL dependency DAG (including VHDL-93 component instantiations and multi-library packages) with zero `--src` flags.
+* **External workspace mode** (`.tbf.yaml` in any project directory): configure `sim:`, optional `stop_time:`, `timeout_s:`, `osvvm_dir:`, `sources:` / `exclude:` / `prefer:` globs, custom `libraries:` mappings, and per-bench `benches:` entries (`generics`, `mkdir`, `stage_files`, `isolate_tests`, `sources`, `exclude`, `timeout_s`, `stop_time`, `allow_assert`, `skip`, `tags`) once; `tbf run <tb>` (or `tbf run path/to/tb.vhd`, `tbf run "tb_*"`, `tbf run --list`, `tbf run --discover [--tag TAG] [--include-skipped] [--junit-xml PATH] [--cobertura PATH]`) automatically resolves the VHDL dependency DAG (including VHDL-93 component instantiations and multi-library packages) with zero `--src` flags, writes `workspace_summary.json`, combines per-bench JUnit XML, and merges workspace coverage into Cobertura XML. Also supports `TBF_CONFIG_FILE`, `TBF_WORKSPACE_ROOT`, and `TBF_OSVVM_DIR`.
 * **Non-intrusive legacy adoption**: unmodified plain VHDL-93/2008 testbenches (`assert ... severity error`, `std.env.finish`, free-running clocks with `--stop-time`, or `assert false report "End of simulation" severity failure`) run out-of-the-box via `tbf run` (auto-detected or `--legacy`) and emit a full schema-v2 `tbf_summary.json` (`legacy: true`). Dropping `use tbf.tbf_pkg.all;` into an existing bench works without `tbf_init` (lazy auto-init), and flat-pin Wishbone (`tbf_wb_pkg`) / AXI4-Lite (`tbf_axil_pkg`) overloads drive discrete DUT wires without wrapper records.
 * `pytests/` modules that need host-only files (project rigs and flows under `projects/*/tbf`, the house benches `lib/*/tb/tb_tbf_*.vhd`, CAN/Ethernet RTL, `sim/formal.sh`) are not collected standalone and run in the host gate. See `HOST_ONLY_MODULES` in `pytests/conftest.py`.
 * **Known limitation:** `tbf verify bisect` in commit mode walks the git history of the repo it runs in. In fpga-library, tbf is a submodule, so worktrees of fpga-library commits made after the split have an empty `lib/tbf` and those probes report SKIP. Bisect tbf itself inside this repo, where every commit has the tbf files.
@@ -88,17 +88,33 @@ tbf configs show profiles.yaml fast_sim
 
 `tbf verify shrink <tb> --sim SIM --script FILE` (alias: `tbf shrink --tb TB`) reduces a failing rig script to a 1-minimal op list and writes `<out>/shrunk.script`. A step is one script op. The original script must FAIL. See [docs/design/HAL.md](../design/HAL.md#tbf-l4-shrink-fuzz-and-the-rest-of-the-search-loop).
 
-`tbf verify fuzz <tb> --sim SIM --script FILE` (alias: `tbf fuzz --tb TB`) mutates that script under `tbf run --cover` and keeps a mutant that hits a new coverage bin. `--cover` is nvc and fork only. A `TBF_COV_DUMP` file is used when fork NVC writes one; otherwise the run's `.ncdb` is exported. See [docs/design/HAL.md](../design/HAL.md#tbf-l4-shrink-fuzz-and-the-rest-of-the-search-loop).
+`tbf verify fuzz <tb> --sim SIM [--script FILE]` (alias: `tbf fuzz --tb TB`) mutates a rig script under `tbf run --cover` (`ghdl`, `nvc`, `fork`, `questa`), or with `--sim forkline` runs Forkline's coverage-guided RTL fuzzer (`--budget`, `--clock`, `--reset`, `--xguard`, `--emit-tb`, `--emit-wave`, `--cov`, `--oracle nvc|ghdl`). See [docs/design/HAL.md](../design/HAL.md#tbf-l4-shrink-fuzz-and-the-rest-of-the-search-loop).
 
-`tbf verify cover <tb> --sim SIM` runs seeds until coverage v2 goals are met, merging missed bins across seeds (a bin closes when any seed hits it). `--format llm` prints a `to hit:` line for each bin still open. Memo stays off. See [RAND.md](../guides/RAND.md#coverage-campaign).
+`tbf verify cover <tb> --sim SIM` runs seeds until coverage v2 goals are met, merging missed bins across seeds (a bin closes when any seed hits it). `--format llm` prints a `to hit:` line for each bin still open. Memo stays off. See [RAND.md](../guides/RAND.md#coverage-campaign). `tbf verify cover --merge PATH ... [-o merged] [--merge-mode union|intersect] [--cobertura PATH] [--html DIR] [--exclude-file PATH] [--per-file] [--relative DIR] --sim nvc|fork|forkline` merges `.ncdb` (`nvc`/`fork`) or `.fcov.json` (`forkline`) code-coverage databases across benches/runs and exports Cobertura XML (plus HTML on `nvc`/`fork`; `tbf run --cover [--cover-spec FILE] [--cobertura PATH]` enables coverage and exports per-run Cobertura XML directly).
 
-`tbf verify fault <tb> --sim fork` (alias: `tbf fault --tb TB`) loads a stuck-at through `tbf_fault_load` when `TBF_CAP_FAULT` is set. `tbf verify fault --mutate` (alias: `tbf mutate`) forces the same net by editing the DUT source. See [docs/design/HAL.md](../design/HAL.md#tbf-l4-shrink-fuzz-and-the-rest-of-the-search-loop). `tbf verify fault <tb> --campaign --dut FILE` grades the bench: many source mutants on every `--sims` simulator, a mutation score per bench, survivors split into `unchecked` and `unexercised`, and on fork NVC a map of DUT signals no check observes. See [VERIFY.md](../guides/VERIFY.md#tbf-verify-fault---campaign).
+`tbf verify fault <tb> --sim fork` (alias: `tbf fault --tb TB`) loads a stuck-at through `tbf_fault_load` when `TBF_CAP_FAULT` is set. `tbf verify fault --mutate` (alias: `tbf mutate`) forces the same net by editing the DUT source. See [docs/design/HAL.md](../design/HAL.md#tbf-l4-shrink-fuzz-and-the-rest-of-the-search-loop). `tbf verify fault <tb> --campaign --dut FILE` grades the bench: many source mutants on every `--sims` simulator, a mutation score per bench, survivors split into `unchecked` and `unexercised`, and on fork NVC a map of DUT signals no check observes. With `--sim forkline`, single runs execute native `forkline fault` (`--model`, `--scope`, `--include`, `--at`, `--detect`, `--coi-prune`), and `--campaign` executes native `forkline mutate` (supporting `--elim-equiv` solver proving and writing `campaign.json` / `campaign.html`). See [VERIFY.md](../guides/VERIFY.md#tbf-verify-fault---campaign).
 
-`tbf verify whatif <tb> --sim SIM` (alias: `tbf whatif`, not deprecated) searches the causal cone for one stuck-at that flips FAIL to PASS and writes a `counterfactual` object into `tbf_summary.json`. See [VERIFY.md](../guides/VERIFY.md#tbf-verify-whatif).
+`tbf verify whatif <tb> --sim SIM` (alias: `tbf whatif`, not deprecated) searches the causal cone for one stuck-at that flips FAIL to PASS and writes a `counterfactual` object into `tbf_summary.json` (with `--sim forkline`, delegates directly to Forkline CoW `why` root-cause localization). See [VERIFY.md](../guides/VERIFY.md#tbf-verify-whatif).
 
-`tbf verify rewind <tb> --sim SIM` (alias: `tbf rewind`, not deprecated) and `tbf run --rewind` soak with waves off and, on failure, replay with `fail.fst` and `TBF_CONE_JSON_PATH`. Default mode is elab-cache. See [VERIFY.md](../guides/VERIFY.md#tbf-rewind).
+`tbf verify rewind <tb> --sim SIM` (alias: `tbf rewind`, not deprecated) and `tbf run --rewind` soak with waves off and, on failure, replay with `fail.fst` and `TBF_CONE_JSON_PATH` (on `forkline`, single-pass `--wave-on-error` flight recorder + `forkline why` causal cone). Default mode is elab-cache. See [VERIFY.md](../guides/VERIFY.md#tbf-rewind).
 
-`tbf verify formal` (alias: `tbf formal`, not deprecated) runs `sby` on a `.sby` file and, on FAIL, writes `cex.script` plus a `tbf_fail` replay bench. `--export-sim` reads a `.yw`, `.vcd`, or sby workdir without a testbench or `--sim`. See [VERIFY.md](../guides/VERIFY.md#tbf-verify-formal).
+`tbf verify cdc <top> [--src FILE ...] [--related-clocks A:B] [--sdc PATH] [--waive RULE] [--async-inputs]` runs Forkline's static Clock-Domain-Crossing and async-reset glitch analyzer and writes `<workdir>/tbf_cdc.json`.
+
+`tbf verify chaos <tb> [--scope PATH] [--at TIME] [--xprop|--no-xprop] [--rdw] [--seeds N] [--qual EXPR] [--observe SIG]` runs Forkline's CoW power-up randomization, X-propagation, and BRAM read-during-write divergence check and writes `<workdir>/tbf_chaos.json`.
+
+`tbf verify slice <tb> --sig PATH [--at TIME] [--depth N] [--inject PATH --bit N --at-inject TIME]` runs Forkline's dynamic backward causal slice and writes `<workdir>/tbf_slice.json`. `tbf verify diff <tb> --inject PATH --at TIME [--bit N] [--sig PATH]` pinpoints the exact first divergence between golden and faulty timelines (`<workdir>/tbf_diff.json`).
+
+`tbf verify fix <top> [--scope PATH] [--file SUBSTR] [--psl] [--prove] [--solver SOLVER] [--cycles N] [--all] [--apply]` synthesizes and verifies minimal 1-line VHDL patches via CoW simulation or Z3 k-induction (`<workdir>/tbf_fix.json`).
+
+`tbf verify mine <tb> [--scope PATH] [--clock SIG] [--reset SIG] [--rank-mutants] [--emit-hw-monitor OUT.vhd]` mines dynamic RTL invariants and optionally emits a synthesizable VHDL-2008 monitor (`<workdir>/tbf_mine.json`).
+
+`tbf verify hw-replay [top] --capture FILE [--scope SCOPE] [--tick-ns N] [--map CAP=PORT] [--emit-tb OUT.vhd]` replays VCD/CSV/JSON silicon captures against RTL or emits a standalone VHDL replay testbench (`<workdir>/tbf_hw_replay.json`).
+
+`tbf verify eq --ref ENT_A --impl ENT_B [--cycles N] [--prove] [--output PORT] [--clock SIG] [--solver SOLVER] [--no-solve]` formally proves combinational/sequential RTL equivalence via Forkline (`<workdir>/tbf_eq.json`).
+
+`tbf verify close <top> --cov FILE.fcov.json [--cycles N] [--solver SOLVER] [--out-dir DIR]` synthesizes SMT-guided concrete witnesses for uncovered FSM/toggle holes (`<workdir>/tbf_close.json`).
+
+`tbf verify formal` (alias: `tbf formal`, not deprecated) runs `sby` on a `.sby` file (or Forkline native BMC / k-induction / PSL / reachability when `--sim forkline`, `--psl`, `--prove`, `--target`, or `--top` is given) and, on FAIL, writes `cex.script` plus a `tbf_fail` replay bench (or `<workdir>/tbf_formal.json`). `--export-sim` reads a `.yw`, `.vcd`, or sby workdir without a testbench or `--sim`. See [VERIFY.md](../guides/VERIFY.md#tbf-verify-formal).
 
 `tbf verify bisect <tb> --sim SIM --good A [--bad B]` finds the first commit on the first-parent path where the bench goes from PASS to FAIL, then runs `shrink.ddmin` over that commit's hunks and writes the 1-minimal failing hunk set as `minimal.patch` plus `report.json` under `build/bisect/<tb>-<sim>/`. `--src REL` (repeatable) runs this tbf as a fixed harness on files taken from each commit; without it each commit's own `tbf run` is used. A comma list in `--sim` bisects per simulator and reports cross-sim agreement. Probes use one disposable worktree that is moved aside, never deleted. No alias: it is only a `verify` sub-command. See [VERIFY.md](../guides/VERIFY.md#tbf-verify-bisect).
 
@@ -110,9 +126,9 @@ tbf configs show profiles.yaml fast_sim
 
 `tbf flow <spec> --sim SIM [--tb TB] [--only NAME] [--format human|llm|json]` runs a YAML flow table or a Python flow module. `python -m tbf_flow` is the same command. `--board <ip>` drives a board peer instead of a simulator. `tbf cosim serve` wraps `python -m tbf_cosim serve`; `python -m tbf_cosim run` is unchanged and is what `Run-TbfQuesta.bat` uses.
 
-`--no-cache` analyses every source in the work directory, the same split `run.sh` uses (`src/` into library `tbf`, everything else into `work`). The last line is `tbf: PASS|FAIL <tb> sim=<sim> wall_ms=<ms> cache=hit|miss|off`.
+`--timeout SECONDS` enforces a hard wall-clock cap on `tbf run` (exits 2 on timeout; also configurable via `timeout_s:` in `.tbf.yaml`). `--no-cache` analyses every source in the work directory, the same split `run.sh` uses (`src/` into library `tbf`, everything else into `work`). The last line is `tbf: PASS|FAIL <tb> sim=<sim> wall_ms=<ms> cache=hit|miss|off`.
 
-`TBF_FORK_NVC` (fork NVC; there is no built-in default path and no fallback to stock `nvc`), `NVC` / `GHDL`, and Questa (`QUESTA_DIR`, then legacy `QDIR`, then `vsim` on `PATH`) locate the simulator binaries. `tbf env sims` shows `not configured` with the variable to set when one is missing. The vsim license banner is hidden on the console (it stays in the log); set `TBF_SHOW_BANNER=1` to show it. Output goes to `build/tbf-run/<sim>/<tb>/` (including
+`TBF_FORK_NVC` (fork NVC; there is no built-in default path and no fallback to stock `nvc`), `NVC` / `GHDL`, `TBF_OSVVM_DIR` (optional OSVVM VHDL source directory for automatic cached library `osvvm` compilation), and Questa (`QUESTA_DIR`, then legacy `QDIR`, then `vsim` on `PATH`) locate the simulator binaries and external libraries. `tbf env sims` shows `not configured` with the variable to set when one is missing. The vsim license banner is hidden on the console (it stays in the log); set `TBF_SHOW_BANNER=1` to show it. Output goes to `build/tbf-run/<sim>/<tb>/` (including
 `tbf_summary.json`, and `fail.fst` on `fork`).
 
 ## Conformance pack
@@ -121,7 +137,7 @@ tbf configs show profiles.yaml fast_sim
 
 ## Candidate simulator: forkline
 
-`forkline` is optional. Set `FORKLINE` to the binary or put `forkline` on `PATH`. `TBF_FORKLINE_STOP` is the simulation stop time (default `3600sec`; a bench ends itself with `finish`, so this is only a ceiling, and a short value such as `1ms` stops long benches like `tb_tbf_time` before they print their summary). It is not one of GHDL, stock NVC, fork NVC, or Questa, and it is never part of the four-simulator identical-verdict invariant. `tbf env sims` lists it as `candidate`. When the binary is missing, `tbf run --sim forkline` exits 2 and prints `forkline not found: set FORKLINE=/path/to/forkline or put it on PATH (optional candidate simulator, skipped)`. A bench that says `library tbf;` is compiled with `--lib tbf=<workdir>/forkline-tbf` (the core sources copied there). The analysed library cache is not used. `--cover`, `--netlist`, `--seeds`, and `--rewind` are rejected on this candidate.
+`forkline` is optional. Set `FORKLINE` to the binary or put `forkline` on `PATH`. `TBF_FORKLINE_STOP` is the simulation stop time (default `3600sec`; a bench ends itself with `finish`, so this is only a ceiling, and a short value such as `1ms` stops long benches like `tb_tbf_time` before they print their summary). It is not one of GHDL, stock NVC, fork NVC, or Questa, and it is never part of the four-simulator identical-verdict invariant. `tbf env sims` lists it as `candidate`. When the binary is missing, `tbf run --sim forkline` exits 2 and prints `forkline not found: set FORKLINE=/path/to/forkline or put it on PATH (optional candidate simulator, skipped)`. A bench that says `library tbf;` is compiled with `--lib tbf=<workdir>/forkline-tbf` (the core sources copied there). The analysed library cache is not used. `--wave`/`--gui`, `--cover`/`--cobertura` (producing `<top>.fcov.json` and Cobertura XML), `--rewind` (single-pass `--wave-on-error` flight recorder + `forkline why`), `--triage` (CoW `forkline why` causal cone), `tbf verify cover --merge`, `tbf verify whatif --sim forkline` (`forkline why`), `tbf verify probe --sim forkline`, `tbf verify cdc`, `tbf verify chaos`, `tbf verify slice`, `tbf verify diff`, `tbf verify fix`, `tbf verify mine`, `tbf verify hw-replay`, `tbf verify formal --sim forkline`, `tbf verify eq`, `tbf verify close`, `tbf verify fault --sim forkline` (single or `--campaign [--elim-equiv]`), and `tbf verify fuzz --sim forkline` (with optional `--oracle nvc|ghdl`) are supported; `--cover-spec` and `--netlist` remain rejected on this candidate.
 
 ```bash
 FORKLINE=/path/to/forkline tbf run tb_tbf_core --sim forkline
@@ -362,15 +378,28 @@ The server speaks newline-delimited JSON-RPC 2.0 on stdio (`initialize`, `tools/
 
 | Tool | CLI |
 | --- | --- |
-| `tbf_run` | `tbf run <tb> --sim <sim> --format llm` |
+| `tbf_run` | `tbf run <tb> --sim <sim> --format llm` (supports `filter`, `isolate_tests`, `timeout`, `cover`, `cobertura`, `triage`, and `forkline`) |
 | `tbf_whatif` | `tbf verify whatif ...` |
 | `tbf_shrink` | `tbf verify shrink ... --script` |
 | `tbf_metamorphic` | `tbf verify metamorphic --law ...` |
 | `tbf_fault` | `tbf verify fault ...` |
 | `tbf_adequacy` | `tbf verify fault <tb> --campaign --dut ... --format llm` (see [VERIFY.md](../guides/VERIFY.md#tbf-verify-fault---campaign)) |
+| `tbf_discover` | `tbf run [pattern] --discover --list --format json` |
+| `tbf_doctor` | `tbf env doctor --format json` |
+| `tbf_cover` | `tbf verify cover --merge ... [--cobertura PATH] --format json` |
+| `tbf_probe` | `tbf verify probe <tb> --action ... --format json` |
+| `tbf_cdc` | `tbf verify cdc <top> --sim forkline [--sdc PATH] --format json` |
+| `tbf_chaos` | `tbf verify chaos <tb> --sim forkline [--xprop|--no-xprop] [--rdw] --format json` |
+| `tbf_fuzz` | `tbf verify fuzz <top> --sim forkline [--budget 5s] [--oracle nvc|ghdl] --format json` |
+| `tbf_rewind` | `tbf verify rewind <tb> --sim <sim> --format json` |
+| `tbf_slice` | `tbf verify slice <tb> --sig PATH --format json` |
+| `tbf_fix` | `tbf verify fix <top> [--psl] [--prove] --format json` (proposal-only) |
+| `tbf_formal` | `tbf verify formal --sim forkline --top ENT [--psl] [--prove] --format json` |
+| `tbf_eq` | `tbf verify eq --ref A --impl B [--prove] --format json` |
+| `tbf_signoff` | `tbf verify signoff <tb> [--dut PATH] [--stages ...] --format llm\|json` |
 
-`tbf_run` always passes `--format llm`. `tbf_metamorphic` may omit `tb` and `sim` when the law does not need them.
+`tbf_run` always passes `--format llm`. `tbf_metamorphic` may omit `tb` and `sim` when the law does not need them. All tools accept `forkline` where supported (`tbf_cover` supports `nvc`, `fork`, `forkline`; `tbf_cdc`, `tbf_chaos`, `tbf_slice`, `tbf_fix`, `tbf_formal`, `tbf_eq` target `forkline`; `tbf_signoff` orchestrates all installed simulators sequentially).
 
 ### Path confinement
 
-`--root` is resolved with `realpath` and must be a directory. Every path argument (`workdir`, `src` entries, `summary`, `script`, `dut`) is resolved the same way and must stay inside that root. A path that starts with `-` is rejected. When `workdir` is omitted, the tool uses `<root>/build/mcp/<tool>/<tb>`.
+`--root` is resolved with `realpath` and must be a directory. Every path argument (`workdir`, `src` entries, `summary`, `script`, `dut`, `cobertura`, `merge` entries, `out`, `sdc`, `emit_tb`) is resolved the same way and must stay inside that root. A path that starts with `-` is rejected. When `workdir` is omitted, stateful tools use `<root>/build/mcp/<tool>/<tb>`.

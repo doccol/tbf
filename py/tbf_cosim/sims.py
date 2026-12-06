@@ -23,6 +23,7 @@ import re
 import shutil
 import sys
 from pathlib import Path
+from typing import Sequence
 
 __all__ = [
     "CANDIDATE_SIMS",
@@ -362,6 +363,7 @@ class NvcSim(Sim):
         # Non-empty values (for example "statement,branch,toggle") add
         # --cover and a relative --cover-file to elaborate only.
         self.cover: str | None = None
+        self.cover_spec: str | None = None
 
     def available(self) -> bool:
         return (os.path.isfile(self.binary) and os.access(self.binary, os.X_OK)) or shutil.which(self.binary) is not None
@@ -379,6 +381,9 @@ class NvcSim(Sim):
         cover = str(getattr(self, "cover", "") or "")
         if cover:
             elab.append(f"--cover={cover}")
+            cover_spec = str(getattr(self, "cover_spec", "") or "")
+            if cover_spec:
+                elab.append(f"--cover-spec={cover_spec}")
             elab.append(f"--cover-file={top}.ncdb")
         elab.extend(_generic_args(generics))
         elab.append(top)
@@ -505,6 +510,8 @@ class ForklineSim(Sim):
             detected = str(sib_forkline)
         self.binary = detected or "forkline"
         self.stop = os.environ.get("TBF_FORKLINE_STOP") or FORKLINE_DEFAULT_STOP
+        self.cov_out: str | None = None
+        self.wave_on_error: str | None = None
         self._files: list[str] = []
         self._libs: list[str] = []
         self._staged: dict[str, tuple[list[str], list[str]]] = {}
@@ -517,15 +524,17 @@ class ForklineSim(Sim):
         workdir: str,
         tbf_sources: list[str],
         extra_sources: list[str],
+        *,
+        extra_libs: Sequence[tuple[str, str]] | None = None,
     ) -> tuple[list[str], list[str]]:
-        """Stage ``tbf_sources`` into ``<workdir>/forkline-tbf/`` if needed.
+        """Stage ``tbf_sources`` and any custom library sources into ``<workdir>/``.
 
         Removes stale ``.vhd`` files left behind by a previous HAL body switch
         (e.g. ``tbf_hal_portable_body.vhd`` vs ``tbf_hal_nvc_body.vhd``) and
         stores per-workdir argv slices so concurrent ``--seeds`` runs stay safe.
         """
         uses_tbf = False
-        for src in extra_sources:
+        for src in [*extra_sources, *(s for _lib, s in (extra_libs or ()))]:
             try:
                 text = Path(src).read_text(encoding="utf-8", errors="replace")
             except OSError:
@@ -533,6 +542,27 @@ class ForklineSim(Sim):
             if _LIBRARY_TBF.search(text):
                 uses_tbf = True
                 break
+        libs: list[str] = []
+        if extra_libs:
+            grouped: dict[str, list[str]] = {}
+            for raw_lib, src in extra_libs:
+                lib = str(raw_lib or "").strip().lower()
+                if not lib:
+                    continue
+                grouped.setdefault(lib, []).append(src)
+            for lib, lib_srcs in grouped.items():
+                lib_dest = Path(workdir) / f"forkline-lib-{lib}"
+                lib_dest.mkdir(parents=True, exist_ok=True)
+                wanted_lib = {Path(src).name for src in lib_srcs}
+                for old in lib_dest.iterdir():
+                    if old.is_file() and old.suffix.lower() in (".vhd", ".vhdl") and old.name not in wanted_lib:
+                        try:
+                            old.unlink()
+                        except OSError:
+                            pass
+                for src in lib_srcs:
+                    shutil.copy2(src, lib_dest / Path(src).name)
+                libs.extend(["--lib", f"{lib}={lib_dest}"])
         if uses_tbf:
             dest = Path(workdir) / "forkline-tbf"
             dest.mkdir(parents=True, exist_ok=True)
@@ -545,9 +575,7 @@ class ForklineSim(Sim):
                         pass
             for src in tbf_sources:
                 shutil.copy2(src, dest / Path(src).name)
-            libs = ["--lib", f"tbf={dest}"]
-        else:
-            libs = []
+            libs.extend(["--lib", f"tbf={dest}"])
         files = list(extra_sources)
         self._libs = libs
         self._files = files
@@ -562,6 +590,16 @@ class ForklineSim(Sim):
 
     def run_cmd(self, workdir, top, generics=None):
         libs, files = self._staged.get(str(workdir), (self._libs, self._files))
+        cov_args: list[str] = []
+        if self.cov_out:
+            cov_p = Path(self.cov_out)
+            cov_target = cov_p if cov_p.is_absolute() else (Path(workdir) / cov_p).resolve()
+            cov_args = ["--cov", str(cov_target)]
+        woe_args: list[str] = []
+        if self.wave_on_error:
+            woe_p = Path(self.wave_on_error)
+            woe_target = woe_p if woe_p.is_absolute() else (Path(workdir) / woe_p).resolve()
+            woe_args = ["--wave-on-error", str(woe_target)]
         return [
             self.binary,
             "sim",
@@ -569,6 +607,8 @@ class ForklineSim(Sim):
             top,
             "--stop",
             self.stop,
+            *cov_args,
+            *woe_args,
             *_generic_args(generics),
             *libs,
             *files,

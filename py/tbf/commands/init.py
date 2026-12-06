@@ -15,30 +15,56 @@ def _detect_sim() -> str:
     return "ghdl"
 
 
-def _scan_vhdl(root: Path) -> tuple[list[str], list[str], bool]:
+def _scan_vhdl(root: Path) -> tuple[list[str], list[str], bool, bool, bool, bool, bool]:
     rtl_dirs: set[str] = set()
     tbs: list[str] = []
+    has_tb_prefix = False
+    has_tb_suffix = False
     uses_vunit = False
+    uses_osvvm = False
+    sim_entities: set[str] = set()
+    rtl_entities: set[str] = set()
     skip = {".git", "build", "vunit_out", "__pycache__", ".pytest_cache"}
+    ent_re = re.compile(r"\bentity\s+([A-Za-z][A-Za-z0-9_]*)\s+is\b", re.IGNORECASE)
+    sim_parts = {"sim", "models", "model", "behav", "behavioral"}
 
-    for p in sorted(root.rglob("*.vhd")):
-        if any(part in skip for part in p.parts):
-            continue
+    vhdl_files = sorted(
+        p
+        for p in root.rglob("*")
+        if p.is_file() and p.suffix.lower() in (".vhd", ".vhdl") and not any(part in skip for part in p.parts)
+    )
+    for p in vhdl_files:
         rel = p.relative_to(root)
         name = p.stem
-        if name.lower().startswith("tb_"):
+        low = name.lower()
+        ext = p.suffix.lower()
+        if low.startswith("tb_"):
             tbs.append(name)
+            has_tb_prefix = True
+        elif low.endswith("_tb"):
+            tbs.append(name)
+            has_tb_suffix = True
         else:
-            parent = str(rel.parent)
-            rtl_dirs.add(f"{parent}/*.vhd" if parent != "." else "*.vhd")
-        if not uses_vunit:
-            try:
-                txt = p.read_text(encoding="utf-8", errors="ignore")
-                if re.search(r"\blibrary\s+vunit_lib\b", txt, re.IGNORECASE):
-                    uses_vunit = True
-            except OSError:
-                pass
-    return sorted(rtl_dirs), tbs, uses_vunit
+            parent = rel.parent.as_posix()
+            rtl_dirs.add(f"{parent}/*{ext}" if parent != "." else f"*{ext}")
+        try:
+            raw = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        cleaned = re.sub(r"--[^\n]*", "", raw)
+        if not uses_vunit and re.search(r"\blibrary\s+[^;]*\bvunit_lib\b[^;]*;", cleaned, re.IGNORECASE):
+            uses_vunit = True
+        if not uses_osvvm and re.search(r"\blibrary\s+[^;]*\bosvvm\b[^;]*;", cleaned, re.IGNORECASE):
+            uses_osvvm = True
+        parts_lower = {part.lower() for part in rel.parts[:-1]}
+        for m in ent_re.finditer(cleaned):
+            ent = m.group(1).lower()
+            if parts_lower & sim_parts:
+                sim_entities.add(ent)
+            else:
+                rtl_entities.add(ent)
+    has_sim_rtl_dups = bool(sim_entities & rtl_entities)
+    return sorted(rtl_dirs), tbs, uses_vunit, uses_osvvm, has_sim_rtl_dups, has_tb_prefix, has_tb_suffix
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -52,10 +78,12 @@ def cmd_init(args: argparse.Namespace) -> int:
         return 1
 
     sim = getattr(args, "sim", None) or _detect_sim()
-    rtl_globs, tbs, uses_vunit = _scan_vhdl(root)
+    rtl_globs, tbs, uses_vunit, uses_osvvm, has_dups, has_tb_prefix, has_tb_suffix = _scan_vhdl(root)
     sources = list(rtl_globs)
-    if tbs:
+    if has_tb_prefix:
         sources.append("**/tb_*.vhd")
+    if has_tb_suffix:
+        sources.append("**/*_tb.vhd")
     if not sources:
         sources = ["rtl/**/*.vhd", "tb/**/tb_*.vhd"]
 
@@ -67,6 +95,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     ]
     for s in sources:
         lines.append(f'  - "{s}"')
+    if has_dups:
+        lines.extend(["prefer:", '  - "sim/**"'])
     dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     print(f"wrote {dest}")
@@ -75,6 +105,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     print(f"  benches   : {len(tbs)} detected" + (f" (e.g. {tbs[0]})" if tbs else ""))
     if uses_vunit:
         print("  vunit_lib : detected (adapters/vunit_compat auto-injected on `tbf run`)")
+    if uses_osvvm:
+        print("  osvvm     : detected (set TBF_OSVVM_DIR or osvvm_dir: in .tbf.yaml)")
     if tbs:
         print(f"  next      : tbf run {tbs[0]} --format card")
     else:

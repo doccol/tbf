@@ -73,7 +73,9 @@ def _live_checkpoint() -> bool:
 
 
 def select_mode(sim: str) -> str:
-    """``cow`` only for a live Linux fork checkpoint; otherwise ``elab-cache``."""
+    """``forkline_flight_recorder`` on forkline, ``cow`` on live fork checkpoint, else ``elab-cache``."""
+    if sim == "forkline":
+        return "forkline_flight_recorder"
     if sim == "fork" and _ckpt_advertised() and _live_checkpoint():
         return "cow"
     return "elab-cache"
@@ -149,10 +151,17 @@ def _inner_cmd(
     generics: list[str] | None,
     accel: str | None,
     extra_args: list[str] | None,
+    *,
+    stop_time: str | None = None,
+    legacy: bool = False,
 ) -> list[str]:
     cmd = [sys.executable, "-m", "tbf", "run", tb, "--sim", sim, "--workdir", str(slot)]
     if accel:
         cmd.extend(["--accel", accel])
+    if stop_time and "--stop-time" not in (extra_args or []):
+        cmd.extend(["--stop-time", stop_time])
+    if legacy and "--legacy" not in (extra_args or []):
+        cmd.append("--legacy")
     for item in generics or []:
         cmd.extend(["-g", item])
     for item in src or []:
@@ -196,6 +205,9 @@ def run_rewind(
     accel: str | None = None,
     format: str = "human",
     extra_args: list[str] | None = None,
+    stop_time: str | None = None,
+    legacy: bool = False,
+    start_cwd: Path | None = None,
     runner=None,
 ) -> tuple[int, RewindResult]:
     """Soak in ``workdir/rewind_soak`` with waves off. Replay only on rc 1.
@@ -213,7 +225,142 @@ def run_rewind(
     soak_dir.mkdir(parents=True, exist_ok=True)
     run = runner or _default_runner
 
-    soak_cmd = _inner_cmd(tb, sim, soak_dir, src, generics, accel, extra_args)
+    if sim == "forkline":
+        woe_dest = (workdir / "fail.vcd").resolve()
+        if woe_dest.exists():
+            move_aside(woe_dest)
+        soak_cmd = _inner_cmd(
+            tb,
+            sim,
+            soak_dir,
+            src,
+            generics,
+            accel,
+            extra_args,
+            stop_time=stop_time,
+            legacy=legacy,
+        )
+        started = time.perf_counter()
+        soak_rc, _soak_text = run(
+            soak_cmd,
+            _child_env(TBF_WAVE="0", TBF_FORKLINE_WAVE_ON_ERROR=str(woe_dest)),
+        )
+        soak_wall = time.perf_counter() - started
+        soak_summary = _read_summary(soak_dir / "tbf_summary.json")
+        fail_ns = _fail_ns(soak_summary)
+
+        if soak_rc == 0:
+            result = RewindResult(
+                mode="forkline_flight_recorder",
+                failed=False,
+                fail_ns=fail_ns,
+                soak_wall_s=soak_wall,
+                replay_wall_s=0.0,
+                wave_file=None,
+                cone_path=None,
+                replay_workdir=None,
+                line=f"tbf: rewind PASS {tb} sim={sim} mode=forkline_flight_recorder",
+            )
+            payload = dict(soak_summary or {"schema_version": 2, "totals": {"failures": 0}})
+            payload["rewind"] = result.as_dict()
+            _write_summary(workdir, payload)
+            return 0, result
+
+        if soak_rc == 2:
+            result = RewindResult(
+                mode="forkline_flight_recorder",
+                failed=True,
+                fail_ns=fail_ns,
+                soak_wall_s=soak_wall,
+                replay_wall_s=0.0,
+                wave_file=None,
+                cone_path=None,
+                replay_workdir=None,
+                line=f"tbf: rewind ERROR {tb} sim={sim} mode=forkline_flight_recorder",
+            )
+            payload = dict(
+                soak_summary or {"schema_version": 2, "totals": None, "error": "rewind soak tool error"}
+            )
+            payload["rewind"] = result.as_dict()
+            _write_summary(workdir, payload)
+            return 2, result
+
+        wave_file: str | None = str(woe_dest) if woe_dest.is_file() else None
+        if wave_file is None:
+            wave_file = _copy_wave(soak_dir / "fail.vcd", woe_dest)
+
+        payload = (
+            dict(soak_summary)
+            if soak_summary is not None
+            else {"schema_version": 2, "totals": {"failures": 1}, "first_fail_ns": fail_ns}
+        )
+        cone_path: str | None = None
+        if runner is None:
+            try:
+                from tbf.forkline_native import (
+                    run_forkline_why,
+                    why_payload_to_cone,
+                    why_payload_to_counterfactual,
+                )
+
+                why_res = run_forkline_why(
+                    tb,
+                    workdir / "rewind_why",
+                    src=src,
+                    start_cwd=start_cwd,
+                    stop=stop_time,
+                    generics=generics,
+                    accel=accel or "auto",
+                )
+                if isinstance(why_res.payload, dict):
+                    cone = why_payload_to_cone(why_res.payload)
+                    if cone is not None:
+                        cone_target = (workdir / "tbf_cone.json").resolve()
+                        cone_target.write_text(json.dumps(cone, indent=2) + "\n", encoding="utf-8")
+                        cone_path = str(cone_target)
+                        payload["causal_cone"] = cone
+                    payload["counterfactual"] = why_payload_to_counterfactual(why_res.payload)
+                    if fail_ns is None:
+                        cf_ns = payload["counterfactual"].get("fail_ns")
+                        if isinstance(cf_ns, int):
+                            fail_ns = cf_ns
+            except Exception:
+                pass
+        else:
+            existing_cone = workdir / "tbf_cone.json"
+            if existing_cone.is_file():
+                cone_path = str(existing_cone)
+            else:
+                soak_cone = soak_dir / "tbf_cone.json"
+                if soak_cone.is_file():
+                    cone_path = str(soak_cone)
+
+        result = RewindResult(
+            mode="forkline_flight_recorder",
+            failed=True,
+            fail_ns=fail_ns,
+            soak_wall_s=soak_wall,
+            replay_wall_s=0.0,
+            wave_file=wave_file,
+            cone_path=cone_path,
+            replay_workdir=None,
+            line=f"tbf: rewind FAIL {tb} sim={sim} mode=forkline_flight_recorder replay=0",
+        )
+        payload["rewind"] = result.as_dict()
+        _write_summary(workdir, payload)
+        return (soak_rc if soak_rc != 0 else 1), result
+
+    soak_cmd = _inner_cmd(
+        tb,
+        sim,
+        soak_dir,
+        src,
+        generics,
+        accel,
+        extra_args,
+        stop_time=stop_time,
+        legacy=legacy,
+    )
     started = time.perf_counter()
     soak_rc, _soak_text = run(soak_cmd, _child_env(TBF_WAVE="0"))
     soak_wall = time.perf_counter() - started
@@ -256,7 +403,17 @@ def run_rewind(
 
     replay_dir.mkdir(parents=True, exist_ok=True)
     cone_target = replay_dir / "tbf_cone.json"
-    replay_cmd = _inner_cmd(tb, sim, replay_dir, src, generics, accel, extra_args)
+    replay_cmd = _inner_cmd(
+        tb,
+        sim,
+        replay_dir,
+        src,
+        generics,
+        accel,
+        extra_args,
+        stop_time=stop_time,
+        legacy=legacy,
+    )
     started = time.perf_counter()
     replay_rc, _replay_text = run(
         replay_cmd,
@@ -316,6 +473,9 @@ def _invoke(args, *, default_workdir: bool) -> int:
         generics=list(args.generic) if getattr(args, "generic", None) else None,
         accel=getattr(args, "accel", None),
         format=getattr(args, "format", "human") or "human",
+        stop_time=getattr(args, "_stop_time", None) or getattr(args, "stop_time", None),
+        legacy=bool(getattr(args, "legacy", False)),
+        start_cwd=getattr(args, "_start_cwd", None),
     )
     status = "PASS" if rc == 0 else ("ERROR" if rc == 2 else "FAIL")
     emit_format(

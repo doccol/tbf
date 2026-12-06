@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "py"))
 
-from tbf.workspace import WorkspaceConfig, resolve_dag  # noqa: E402
+from tbf.workspace import WorkspaceConfig, load_workspace_file, resolve_dag  # noqa: E402
 
 
 def _classify_tb(path: Path) -> str:
@@ -41,6 +41,8 @@ def main() -> int:
         help="markdown output (refreshes the vunit-conformance markers when present)",
     )
     ap.add_argument("--limit", type=int, default=0, help="optional max non-OSVVM benches to run")
+    ap.add_argument("--timeout", type=int, default=20, help="wall-clock timeout per bench in seconds (default: 20)")
+    ap.add_argument("--config", default=None, help="optional .tbf.yaml config file applied over fpga-library")
     args = ap.parse_args()
 
     fl = Path(args.fpga_lib).resolve()
@@ -48,11 +50,19 @@ def main() -> int:
         print(f"fpga-library not found at {fl}", file=sys.stderr)
         return 2
 
-    ws = WorkspaceConfig(
-        root=fl,
-        has_custom_sources=True,
-        libraries={"work": ["lib/**/*.vhd"]},
-    )
+    if args.config:
+        cfg_path = Path(args.config).resolve()
+        ws = load_workspace_file(cfg_path, root=fl)
+        if not ws.has_custom_sources:
+            ws.has_custom_sources = True
+            ws.libraries = {"work": ["lib/**/*.vhd"]}
+    else:
+        cfg_path = None
+        ws = WorkspaceConfig(
+            root=fl,
+            has_custom_sources=True,
+            libraries={"work": ["lib/**/*.vhd"]},
+        )
 
     tbs = sorted((fl / "lib").rglob("tb_*.vhd"))
     vunit_tbs: list[Path] = []
@@ -68,6 +78,9 @@ def main() -> int:
         vunit_tbs = vunit_tbs[: args.limit]
 
     env = {**os.environ, "PYTHONPATH": str(ROOT / "py")}
+    if cfg_path is not None:
+        env["TBF_CONFIG_FILE"] = str(cfg_path)
+        env["TBF_WORKSPACE_ROOT"] = str(fl)
     results: list[tuple[str, str, str, str]] = []  # (tb, rel, status, note)
 
     for p in vunit_tbs:
@@ -80,6 +93,8 @@ def main() -> int:
         if any(_classify_tb(Path(s)) == "NEEDS_OSVVM" for s in dag.work_sources):
             osvvm_tbs.append(p)
             continue
+        b_cfg = ws.bench_config(tb_ent)
+        wall_cap = float(b_cfg.timeout_s) if (b_cfg and b_cfg.timeout_s is not None) else float(args.timeout)
         cmd = [
             sys.executable,
             "-m",
@@ -96,7 +111,7 @@ def main() -> int:
         for s in dag.work_sources:
             cmd.extend(["--src", s])
         try:
-            proc = subprocess.run(cmd, cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=20)
+            proc = subprocess.run(cmd, cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=wall_cap)
             blob = (proc.stdout + "\n" + proc.stderr).strip()
             if proc.returncode == 0:
                 results.append((tb_ent, rel, "PASS", blob.splitlines()[-1] if blob else ""))
@@ -107,7 +122,7 @@ def main() -> int:
                 )
                 results.append((tb_ent, rel, "FAIL", first_err[:120]))
         except subprocess.TimeoutExpired:
-            results.append((tb_ent, rel, "TIMEOUT", "exceeded 20s wall time"))
+            results.append((tb_ent, rel, "TIMEOUT", f"exceeded {wall_cap:g}s wall time"))
 
     n_pass = sum(1 for r in results if r[2] == "PASS")
     n_fail = sum(1 for r in results if r[2] != "PASS")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -539,6 +540,67 @@ def cmd_whatif(args) -> int:
     src = list(args.src) if getattr(args, "src", None) else None
     generics = list(args.generic) if getattr(args, "generic", None) else None
     accel = getattr(args, "accel", None) or "on"
+    if sim == "forkline":
+        from tbf.forkline_native import (
+            run_forkline_why,
+            why_payload_to_cone,
+            why_payload_to_counterfactual,
+        )
+
+        try:
+            res = run_forkline_why(
+                tb,
+                workdir,
+                src=src,
+                generics=generics,
+                stop=getattr(args, "stop_time", None),
+                start_cwd=getattr(args, "_start_cwd", None),
+                sig=(signals[0] if signals else None),
+                window=(f"{window_ns}ns" if window_ns else None),
+                accel=accel,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError, RuntimeError) as exc:
+            print(f"tbf: whatif: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(res.payload, dict):
+            msg = (res.stderr or res.stdout or f"forkline why exited {res.returncode}").strip()
+            print(f"tbf: whatif: {msg}", file=sys.stderr)
+            return 2
+        raw_payload = dict(res.payload)
+        causes = raw_payload.get("causes")
+        root_cause = raw_payload.get("root_cause")
+        explicit_proven = raw_payload.get("proven")
+        if isinstance(explicit_proven, bool):
+            proven = explicit_proven
+        else:
+            proven = bool(root_cause or (isinstance(causes, list) and len(causes) > 0))
+        lines = [f"tbf: whatif {'PROVEN' if proven else 'NO TRIGGER'} mode=forkline_cow tb={tb} sim=forkline"]
+        if root_cause:
+            lines.append(f"  root_cause: {root_cause}")
+        elif isinstance(causes, list) and causes:
+            lines.append(f"  causes: {causes[0]}")
+        cf_block = why_payload_to_counterfactual(raw_payload)
+        cf_block["proven"] = proven
+        cone_block = why_payload_to_cone(raw_payload)
+        workdir.mkdir(parents=True, exist_ok=True)
+        loaded_doc, _explicit = _load_summary(summary, workdir)
+        sum_doc = dict(loaded_doc) if loaded_doc else {"schema_version": 2, "totals": {}, "sim": "forkline"}
+        sum_doc["counterfactual"] = cf_block
+        if cone_block is not None:
+            sum_doc["causal_cone"] = cone_block
+        if isinstance(raw_payload.get("fail_time_ns"), int):
+            sum_doc["first_fail_ns"] = raw_payload["fail_time_ns"]
+        _write_summary(workdir, sum_doc)
+        out_payload = {
+            "status": "PASS" if proven else "FAIL",
+            "mode": "forkline_cow",
+            "tb": tb,
+            "sim": "forkline",
+            "proven": proven,
+            "forkline": raw_payload,
+        }
+        emit_format(getattr(args, "format", "human"), lines, out_payload)
+        return 0 if proven else 1
     try:
         result = run_whatif(
             tb,

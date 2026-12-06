@@ -235,12 +235,18 @@ for s in "${SIMS[@]}"; do
 done
 # Optional adapters (OSVVM/VUnit): self-checking pytest, skipped when the foreign libraries are absent.
 PYBIN=$(command -v python3 || command -v python || true)
+PYTEST_CMD=()
 if [[ -n "$PYBIN" ]] && "$PYBIN" -c "import pytest" >/dev/null 2>&1; then
-  aout=$(cd "$HERE" && "$PYBIN" -m pytest -q -rs pytests/test_adapters.py 2>&1); arc=$?
+  PYTEST_CMD=("$PYBIN" -m pytest)
+elif command -v pytest >/dev/null 2>&1; then
+  PYTEST_CMD=(pytest)
+fi
+if [[ ${#PYTEST_CMD[@]} -gt 0 ]]; then
+  aout=$(cd "$HERE" && PYTHONPATH="$HERE/py${PYTHONPATH:+:$PYTHONPATH}" "${PYTEST_CMD[@]}" -q -rs pytests/test_adapters.py 2>&1); arc=$?
   if [[ $arc -ne 0 ]]; then echo "FAIL  adapters (test_adapters.py)"; bad=1
   elif grep -q "passed" <<<"$aout" && ! grep -q "SKIPPED" <<<"$aout"; then echo "ok    adapters (osvvm + vunit)"
   else echo "skip  adapters (OSVVM/VUnit not installed)"; fi
-  vout=$(cd "$HERE" && "$PYBIN" -m pytest -q -rs pytests/test_vunit_compat.py 2>&1); vrc=$?
+  vout=$(cd "$HERE" && PYTHONPATH="$HERE/py${PYTHONPATH:+:$PYTHONPATH}" "${PYTEST_CMD[@]}" -q -rs pytests/test_vunit_compat.py 2>&1); vrc=$?
   if [[ $vrc -ne 0 ]]; then echo "FAIL  vunit_compat (test_vunit_compat.py)"; bad=1
   elif grep -q "passed" <<<"$vout"; then echo "ok    vunit_compat (setup/cleanup + run filter + check_equal)"
   else echo "skip  vunit_compat (shim sources or simulators absent)"; fi

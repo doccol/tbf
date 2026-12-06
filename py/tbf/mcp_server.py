@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """tbf MCP server: newline-delimited JSON-RPC 2.0 on stdio.
 
-Fixed allow-list of five tools. Each tool runs ``[sys.executable, -m, tbf, ...]``
+Fixed allow-list of nineteen tools. Each tool runs ``[sys.executable, -m, tbf, ...]``
 as an argv list (never a shell). Every path is realpath'd and must stay inside
 ``--root``. The server process does not change its working directory; children
 run with ``cwd=root``. Output defaults live under ``<root>/build/mcp``.
@@ -23,7 +23,8 @@ TIMEOUT_S = 600
 
 IDENT = r"^[A-Za-z_][A-Za-z0-9_]*$"
 KV = r"^[A-Za-z_][A-Za-z0-9_]*=\S+$"
-SIMS = ["ghdl", "nvc", "fork", "questa"]
+SIMS = ["ghdl", "nvc", "fork", "questa", "forkline"]
+COVER_SIMS = ["nvc", "fork", "forkline"]
 LAWS = [
     "dirty-reset",
     "clock-skew",
@@ -81,6 +82,25 @@ TOOLS: dict[str, dict] = {
                 "workdir": _PATH_NEW,
                 "src": _SRC,
                 "generic": _GENERIC,
+                "filter": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "pattern": r"^[A-Za-z0-9_.*?][A-Za-z0-9_.*?,:-]*$",
+                    "description": "sub-test filter pattern (-k)",
+                },
+                "isolate_tests": {
+                    "type": "boolean",
+                    "description": "run each tbf_run() sub-test in isolation",
+                },
+                "timeout": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 600,
+                    "description": "wall-clock timeout per simulator step in seconds",
+                },
+                "cover": {"type": "boolean", "description": "enable code coverage collection"},
+                "cobertura": {**_PATH_NEW, "description": "Cobertura XML output path inside --root"},
+                "triage": {"type": "boolean", "description": "attach failure root-cause triage"},
                 "format": {
                     "type": "string",
                     "enum": ["llm"],
@@ -99,7 +119,12 @@ TOOLS: dict[str, dict] = {
                 "workdir": _PATH_NEW,
                 "summary": {**_PATH, "description": "tbf_summary.json inside --root"},
                 "signal": _SIGNALS,
-                "kinds": {"type": "string", "maxLength": 128, "description": "comma-separated fault kinds"},
+                "kinds": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "pattern": r"^[A-Za-z0-9_][A-Za-z0-9_, -]*$",
+                    "description": "comma-separated fault kinds",
+                },
                 "window_ns": {"type": "integer", "minimum": 0, "maximum": 10_000_000_000},
                 "script": {**_PATH, "description": "failing rig script inside --root"},
                 "dut": {**_PATH, "description": "DUT VHDL inside --root"},
@@ -132,15 +157,36 @@ TOOLS: dict[str, dict] = {
         ),
     },
     "tbf_fault": {
-        "description": "Stuck-at or source-mutation fault (tbf verify fault).",
+        "description": "Stuck-at, Forkline native fault, or source-mutation fault (tbf verify fault).",
         "inputSchema": _obj(
             {
                 "tb": _TB,
                 "sim": _SIM,
-                "signal": {"type": "string", "pattern": IDENT, "description": "signal to stick"},
+                "signal": {"type": "string", "pattern": IDENT, "description": "signal to stick or include"},
                 "value": {"type": "string", "enum": ["0", "1"], "description": "stuck-at value"},
                 "mutate": {"type": "boolean", "description": "force the source-mutation fallback"},
                 "dut": {**_PATH, "description": "DUT VHDL inside --root"},
+                "model": {
+                    "type": "string",
+                    "enum": ["seu", "sa0", "sa1", "set"],
+                    "description": "Forkline fault model (default seu, or sa0/sa1 when signal is given)",
+                },
+                "scope": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "pattern": r"^[A-Za-z0-9_./:][A-Za-z0-9_./:-]*$",
+                    "description": "hierarchical scope filter (Forkline)",
+                },
+                "at": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "pattern": r"^[0-9]+(\.[0-9]+)?(fs|ps|ns|us|ms|s)$",
+                    "description": "injection timestamp, e.g. 50ns (Forkline)",
+                },
+                "coi_prune": {
+                    "type": "boolean",
+                    "description": "enable Cone-of-Influence fault pruning (Forkline, default true)",
+                },
                 "workdir": _PATH_NEW,
             },
             ("tb", "sim"),
@@ -161,7 +207,7 @@ TOOLS: dict[str, dict] = {
                 },
                 "sims": {
                     "type": "string",
-                    "pattern": r"^(ghdl|nvc|fork|questa)(,(ghdl|nvc|fork|questa))*$",
+                    "pattern": r"^(ghdl|nvc|fork|questa|forkline)(,(ghdl|nvc|fork|questa|forkline))*$",
                     "maxLength": 64,
                     "description": "comma-separated simulators whose verdicts must agree",
                 },
@@ -172,9 +218,360 @@ TOOLS: dict[str, dict] = {
                     "description": "comma-separated mutation operators",
                 },
                 "budget": {"type": "integer", "minimum": 0, "maximum": 10000, "description": "max mutants (0 = all)"},
+                "elim_equiv": {
+                    "type": "string",
+                    "enum": ["auto", "z3", "bitwuzla", "cvc5"],
+                    "description": "SMT solver for Forkline equivalent-mutant elimination",
+                },
                 "workdir": _PATH_NEW,
             },
             ("tb", "sim", "dut"),
+        ),
+    },
+    "tbf_discover": {
+        "description": "Discover workspace testbenches matching an optional glob pattern.",
+        "inputSchema": _obj(
+            {
+                "pattern": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "pattern": r"^[A-Za-z0-9_.*?/][A-Za-z0-9_.*?/-]*$",
+                    "description": "optional testbench name or glob pattern",
+                },
+            },
+        ),
+    },
+    "tbf_doctor": {
+        "description": "Inspect available simulators, native ABI, OSVVM, probe, and viewer health.",
+        "inputSchema": _obj({}),
+    },
+    "tbf_cover": {
+        "description": "Merge code-coverage databases (.ncdb or .fcov.json) and export Cobertura XML.",
+        "inputSchema": _obj(
+            {
+                "merge": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "items": _PATH,
+                    "description": "coverage database files or directories inside --root",
+                },
+                "sim": {
+                    "type": "string",
+                    "enum": COVER_SIMS,
+                    "description": "simulator owning the coverage databases (default: nvc)",
+                },
+                "out": {**_PATH_NEW, "description": "merged database path inside --root"},
+                "cobertura": {**_PATH_NEW, "description": "Cobertura XML output path inside --root"},
+                "merge_mode": {
+                    "type": "string",
+                    "enum": ["union", "intersect"],
+                    "description": "merge mode for NVC databases",
+                },
+                "workdir": _PATH_NEW,
+            },
+            ("merge",),
+        ),
+    },
+    "tbf_probe": {
+        "description": "Run optional probe-tool full-design logging/triage (with portable fallback).",
+        "inputSchema": _obj(
+            {
+                "tb": _TB,
+                "action": {
+                    "type": "string",
+                    "enum": ["tree", "changes", "triage", "why"],
+                    "description": "probe action (default: triage)",
+                },
+                "sim": _SIM,
+                "src": _SRC,
+                "sig": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "pattern": r"^[A-Za-z0-9_./:][A-Za-z0-9_./:-]*$",
+                    "description": "target signal path",
+                },
+                "time": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "pattern": r"^[0-9]+(\.[0-9]+)?(fs|ps|ns|us|ms|s)$",
+                    "description": "target failure timestamp (e.g. 1305ns)",
+                },
+                "workdir": _PATH_NEW,
+            },
+            ("tb",),
+        ),
+    },
+    "tbf_cdc": {
+        "description": "Static Clock-Domain-Crossing and async-reset glitch analysis on Forkline (tbf verify cdc).",
+        "inputSchema": _obj(
+            {
+                "tb": _TB,
+                "src": _SRC,
+                "generic": _GENERIC,
+                "related_clocks": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": {"type": "string", "maxLength": 128, "pattern": r"^[A-Za-z0-9_.,:][A-Za-z0-9_.,:-]*$"},
+                    "description": "comma-separated related clock groups",
+                },
+                "sdc": {**_PATH, "description": "SDC constraints file inside --root"},
+                "waive": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {"type": "string", "maxLength": 256, "pattern": r"^[A-Za-z0-9_.*:/][A-Za-z0-9_.*:/-]*$"},
+                    "description": "CDC waiver rules",
+                },
+                "async_inputs": {"type": "boolean", "description": "treat primary inputs as asynchronous"},
+                "workdir": _PATH_NEW,
+            },
+            ("tb",),
+        ),
+    },
+    "tbf_chaos": {
+        "description": "Power-up randomization, X-propagation, and BRAM RDW check on Forkline (tbf verify chaos).",
+        "inputSchema": _obj(
+            {
+                "tb": _TB,
+                "src": _SRC,
+                "generic": _GENERIC,
+                "scope": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "pattern": r"^[A-Za-z0-9_./:][A-Za-z0-9_./:-]*$",
+                    "description": "hierarchy scope filter",
+                },
+                "at": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "pattern": r"^[0-9]+(\.[0-9]+)?(fs|ps|ns|us|ms|s)$",
+                    "description": "perturbation timestamp (e.g. 20ns)",
+                },
+                "stop_time": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "pattern": r"^[0-9]+(\.[0-9]+)?(fs|ps|ns|us|ms|s)$",
+                    "description": "simulation stop-time ceiling (e.g. 10us)",
+                },
+                "xprop": {"type": "boolean", "description": "enable X-propagation chaos pairs (default true)"},
+                "rdw": {"type": "boolean", "description": "check BRAM read-during-write collisions"},
+                "seeds": {"type": "integer", "minimum": 1, "maximum": 1024, "description": "number of chaos seeds"},
+                "workdir": _PATH_NEW,
+            },
+            ("tb",),
+        ),
+    },
+    "tbf_fuzz": {
+        "description": "Coverage-guided RTL fuzzing with optional oracle replay on Forkline (tbf verify fuzz).",
+        "inputSchema": _obj(
+            {
+                "tb": _TB,
+                "sim": _SIM,
+                "src": _SRC,
+                "budget": {
+                    "type": "string",
+                    "maxLength": 32,
+                    "pattern": r"^[0-9]+(s|ms|m|sec)$",
+                    "description": "fuzz budget duration (e.g. 5s)",
+                },
+                "iterations": {"type": "integer", "minimum": 1, "maximum": 100000, "description": "max fuzz iterations"},
+                "seed": {"type": "integer", "minimum": 0, "maximum": 2147483647, "description": "PRNG seed"},
+                "clock": {"type": "string", "pattern": IDENT, "maxLength": 128, "description": "clock port name"},
+                "reset": {"type": "string", "pattern": IDENT, "maxLength": 128, "description": "reset port name"},
+                "xguard": {"type": "boolean", "description": "enable X-propagation guard"},
+                "target": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "pattern": r"^[A-Za-z0-9_./:'\"=]+$",
+                    "description": "target signal/value coverpoint",
+                },
+                "emit_tb": {**_PATH_NEW, "description": "output VHDL reproducer testbench inside --root"},
+                "oracle": {"type": "string", "enum": ["nvc", "ghdl"], "description": "oracle simulator for repro replay"},
+                "workdir": _PATH_NEW,
+            },
+            ("tb",),
+        ),
+    },
+    "tbf_rewind": {
+        "description": "Single-pass flight-recorder or soak-and-replay failure triage (tbf verify rewind).",
+        "inputSchema": _obj(
+            {
+                "tb": _TB,
+                "sim": _SIM,
+                "src": _SRC,
+                "generic": _GENERIC,
+                "stop_time": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "pattern": r"^[0-9]+(\.[0-9]+)?(fs|ps|ns|us|ms|s)$",
+                    "description": "simulation stop-time ceiling (e.g. 10us)",
+                },
+                "workdir": _PATH_NEW,
+            },
+            ("tb", "sim"),
+        ),
+    },
+    "tbf_slice": {
+        "description": "Dynamic backward causal slice for a signal (tbf verify slice).",
+        "inputSchema": _obj(
+            {
+                "tb": _TB,
+                "sig": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "pattern": r"^[A-Za-z0-9_./:][A-Za-z0-9_./:-]*$",
+                    "description": "target signal hierarchical path",
+                },
+                "at": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "pattern": r"^[0-9]+(\.[0-9]+)?(fs|ps|ns|us|ms|s)$",
+                    "description": "slice timestamp (e.g. 50ns)",
+                },
+                "stop_time": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "pattern": r"^[0-9]+(\.[0-9]+)?(fs|ps|ns|us|ms|s)$",
+                    "description": "simulation stop-time ceiling",
+                },
+                "depth": {"type": "integer", "minimum": 1, "maximum": 256, "description": "max causal hops"},
+                "src": _SRC,
+                "generic": _GENERIC,
+                "workdir": _PATH_NEW,
+            },
+            ("tb", "sig"),
+        ),
+    },
+    "tbf_fix": {
+        "description": "Proposal-only CEGAR VHDL patch synthesis via Forkline (tbf verify fix).",
+        "inputSchema": _obj(
+            {
+                "tb": _TB,
+                "src": _SRC,
+                "generic": _GENERIC,
+                "scope": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "pattern": r"^[A-Za-z0-9_./:][A-Za-z0-9_./:-]*$",
+                    "description": "hierarchy scope filter",
+                },
+                "stop_time": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "pattern": r"^[0-9]+(\.[0-9]+)?(fs|ps|ns|us|ms|s)$",
+                    "description": "simulation horizon",
+                },
+                "psl": {"type": "boolean", "description": "verify repairs with PSL k-induction"},
+                "prove": {"type": "boolean", "description": "unbounded k-induction proof"},
+                "cycles": {"type": "integer", "minimum": 1, "maximum": 128, "description": "max k-induction cycles"},
+                "solver": {"type": "string", "enum": ["auto", "z3", "bitwuzla", "cvc5"], "description": "SMT solver"},
+                "workdir": _PATH_NEW,
+            },
+            ("tb",),
+        ),
+    },
+    "tbf_formal": {
+        "description": "Forkline native BMC, k-induction, PSL, and reachability checking (tbf verify formal --sim forkline).",
+        "inputSchema": _obj(
+            {
+                "tb": _TB,
+                "src": _SRC,
+                "generic": _GENERIC,
+                "psl": {"type": "boolean", "description": "check embedded -- psl properties"},
+                "prove": {"type": "boolean", "description": "run unbounded k-induction proof"},
+                "cycles": {"type": "integer", "minimum": 1, "maximum": 256, "description": "BMC/k-induction depth"},
+                "clock": {"type": "string", "pattern": IDENT, "maxLength": 128, "description": "primary clock port"},
+                "target": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "pattern": r"^[A-Za-z0-9_./:]+=[A-Za-z0-9_'\"]+",
+                    "description": "reachability target PATH=VAL",
+                },
+                "solver": {"type": "string", "enum": ["auto", "z3", "bitwuzla", "cvc5"], "description": "SMT solver"},
+                "verify_witness": {"type": "boolean", "description": "replay SAT witness in 9-state simulator"},
+                "workdir": _PATH_NEW,
+            },
+            ("tb",),
+        ),
+    },
+    "tbf_eq": {
+        "description": "Formal combinational/sequential equivalence checking on Forkline (tbf verify eq).",
+        "inputSchema": _obj(
+            {
+                "ref": {"type": "string", "pattern": IDENT, "description": "reference RTL entity"},
+                "impl": {"type": "string", "pattern": IDENT, "description": "implementation RTL entity"},
+                "src": _SRC,
+                "generic": _GENERIC,
+                "cycles": {"type": "integer", "minimum": 1, "maximum": 256, "description": "bounded/k-induction depth"},
+                "prove": {"type": "boolean", "description": "run unbounded k-induction equivalence proof"},
+                "output": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {"type": "string", "pattern": IDENT, "maxLength": 128},
+                    "description": "restrict comparison to specific output ports",
+                },
+                "clock": {"type": "string", "pattern": IDENT, "maxLength": 128, "description": "primary clock port"},
+                "solver": {"type": "string", "enum": ["auto", "z3", "bitwuzla", "cvc5"], "description": "SMT solver"},
+                "workdir": _PATH_NEW,
+            },
+            ("ref", "impl"),
+        ),
+    },
+    "tbf_signoff": {
+        "description": "Composite sequential verification sign-off (run+triage -> xsim -> cdc -> chaos -> adequacy -> formal -> [fuzz]).",
+        "inputSchema": _obj(
+            {
+                "tb": _TB,
+                "dut": {**_PATH, "description": "DUT VHDL inside --root for adequacy/formal"},
+                "dut_top": {"type": "string", "pattern": IDENT, "maxLength": 128, "description": "DUT entity name"},
+                "src": _SRC,
+                "generic": _GENERIC,
+                "sims": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "pattern": r"^(auto|all|(nvc|ghdl|forkline|fork|questa)(,(nvc|ghdl|forkline|fork|questa))*)$",
+                    "description": "simulators for run/xsim (auto, all, or comma list)",
+                },
+                "stages": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "pattern": r"^(default|all|(run|xsim|cdc|chaos|adequacy|formal|fuzz)(,(run|xsim|cdc|chaos|adequacy|formal|fuzz))*)$",
+                    "description": "comma-separated signoff stages, default, or all",
+                },
+                "repeat": {"type": "integer", "minimum": 1, "maximum": 20, "description": "repeat count per sim"},
+                "min_score": {"type": "integer", "minimum": 0, "maximum": 100, "description": "min mutation score %"},
+                "budget": {"type": "integer", "minimum": 0, "maximum": 10000, "description": "adequacy mutant budget"},
+                "chaos_seeds": {"type": "integer", "minimum": 1, "maximum": 256, "description": "chaos seeds"},
+                "rdw": {"type": "boolean", "description": "enable BRAM RDW check in chaos"},
+                "formal_cycles": {"type": "integer", "minimum": 1, "maximum": 256, "description": "formal depth"},
+                "prove": {"type": "boolean", "description": "use k-induction in formal stage"},
+                "solver": {"type": "string", "enum": ["auto", "z3", "bitwuzla", "cvc5"], "description": "SMT solver"},
+                "related_clocks": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": {"type": "string", "maxLength": 128, "pattern": r"^[A-Za-z0-9_.,:][A-Za-z0-9_.,:-]*$"},
+                    "description": "comma-separated related clock groups for CDC",
+                },
+                "sdc": {**_PATH, "description": "SDC constraints file inside --root"},
+                "waive": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {"type": "string", "maxLength": 256, "pattern": r"^[A-Za-z0-9_.*:/][A-Za-z0-9_.*:/-]*$"},
+                    "description": "CDC waiver rules",
+                },
+                "stop_time": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "pattern": r"^[0-9]+(\.[0-9]+)?(fs|ps|ns|us|ms|s)$",
+                    "description": "simulation stop-time ceiling",
+                },
+                "fail_fast": {"type": "boolean", "description": "stop downstream stages if run fails"},
+                "require_multi_sim": {"type": "boolean", "description": "require >=2 simulators"},
+                "strict_stages": {"type": "boolean", "description": "error instead of skipping missing tool stages"},
+                "format": {"type": "string", "enum": ["llm", "json"], "description": "output format (default: llm)"},
+                "workdir": _PATH_NEW,
+            },
+            ("tb",),
         ),
     },
 }
@@ -228,6 +625,8 @@ def _check(value, schema, where: str) -> None:
     if t == "array":
         if not isinstance(value, list):
             raise ArgError(f"{where}: expected array")
+        if "minItems" in schema and len(value) < schema["minItems"]:
+            raise ArgError(f"{where}: too few items")
         if len(value) > schema.get("maxItems", 64):
             raise ArgError(f"{where}: too many items")
         for index, item in enumerate(value):
@@ -269,7 +668,7 @@ def confine_args(schema: dict, args: dict, root_real: Path) -> dict:
         if spec.get("x-path"):
             out[key] = confine(root_real, value, must_exist=spec["x-path"] != "out")
         elif isinstance(items, dict) and items.get("x-path"):
-            out[key] = [confine(root_real, item, must_exist=True) for item in value]
+            out[key] = [confine(root_real, item, must_exist=items.get("x-path") != "out") for item in value]
     return out
 
 
@@ -287,6 +686,18 @@ def _extend_flags(argv: list[str], args: dict) -> None:
         argv.extend(["--src", src])
     for generic in args.get("generic") or []:
         argv.extend(["-g", generic])
+    if args.get("filter"):
+        argv.extend(["-k", args["filter"]])
+    if args.get("isolate_tests"):
+        argv.append("--isolate-tests")
+    if args.get("timeout") is not None:
+        argv.extend(["--timeout", str(args["timeout"])])
+    if args.get("cover"):
+        argv.append("--cover")
+    if args.get("cobertura"):
+        argv.extend(["--cobertura", args["cobertura"]])
+    if args.get("triage"):
+        argv.append("--triage")
     if args.get("summary"):
         argv.extend(["--summary", args["summary"]])
     signals = args.get("signal")
@@ -313,7 +724,36 @@ def build_argv(name: str, args: dict, root_real: Path) -> list[str]:
     """Build the ``python -m tbf`` argv for one confined tool call."""
     if name not in TOOLS:
         raise ArgError(f"unknown tool {name!r}")
-    workdir = args.get("workdir") or default_workdir(root_real, name, args.get("tb"))
+    base = [sys.executable, "-m", "tbf"]
+    if name == "tbf_discover":
+        argv = base + ["run"]
+        if args.get("pattern"):
+            argv.append(args["pattern"])
+        argv.extend(["--discover", "--list", "--format", "json"])
+        return argv
+    if name == "tbf_doctor":
+        return base + ["env", "doctor", "--format", "json"]
+    sim = args.get("sim")
+    if name == "tbf_cover":
+        argv = base + [
+            "verify",
+            "cover",
+            "--sim",
+            str(sim or "nvc"),
+            "--merge",
+            *(args.get("merge") or []),
+        ]
+        if args.get("out"):
+            argv.extend(["-o", args["out"]])
+        if args.get("cobertura"):
+            argv.extend(["--cobertura", args["cobertura"]])
+        if args.get("merge_mode"):
+            argv.extend(["--merge-mode", args["merge_mode"]])
+        argv.extend(["--format", "json"])
+        return argv
+
+    workdir_leaf = args.get("tb") or (f"{args.get('ref')}_{args.get('impl')}" if args.get("ref") and args.get("impl") else None)
+    workdir = args.get("workdir") or default_workdir(root_real, name, workdir_leaf)
     # A caller-supplied workdir is already confined to the root. Defaults sit
     # under <root>/build/mcp. Either location is accepted.
     workdir_real = Path(workdir)
@@ -321,9 +761,7 @@ def build_argv(name: str, args: dict, root_real: Path) -> list[str]:
         workdir_real.relative_to(root_real)
     except ValueError:
         raise ArgError(f"workdir {workdir!r} resolves outside the project root") from None
-    base = [sys.executable, "-m", "tbf"]
     tb = args.get("tb")
-    sim = args.get("sim")
     if name == "tbf_run":
         argv = base + ["run", tb, "--sim", sim, "--workdir", workdir, "--format", "llm"]
         _extend_flags(argv, args)
@@ -346,6 +784,14 @@ def build_argv(name: str, args: dict, root_real: Path) -> list[str]:
     if name == "tbf_fault":
         argv = base + ["verify", "fault", tb, "--sim", sim, "--workdir", workdir]
         _extend_flags(argv, args)
+        if args.get("model"):
+            argv.extend(["--model", str(args["model"])])
+        if args.get("scope"):
+            argv.extend(["--scope", str(args["scope"])])
+        if args.get("at"):
+            argv.extend(["--at", str(args["at"])])
+        if "coi_prune" in args:
+            argv.append("--coi-prune" if args["coi_prune"] else "--no-coi-prune")
         return argv
     if name == "tbf_adequacy":
         argv = base + ["verify", "fault", tb, "--sim", sim, "--campaign", "--workdir", workdir, "--format", "llm"]
@@ -358,6 +804,202 @@ def build_argv(name: str, args: dict, root_real: Path) -> list[str]:
             argv.extend(["--ops", args["ops"]])
         if args.get("budget") is not None:
             argv.extend(["--budget", str(args["budget"])])
+        if args.get("elim_equiv"):
+            argv.extend(["--elim-equiv", str(args["elim_equiv"])])
+        return argv
+    if name == "tbf_probe":
+        argv = base + [
+            "verify",
+            "probe",
+            tb,
+            "--action",
+            str(args.get("action") or "triage"),
+            "--workdir",
+            workdir,
+        ]
+        if sim:
+            argv.extend(["--sim", sim])
+        for src in args.get("src") or []:
+            argv.extend(["--src", src])
+        if args.get("sig"):
+            argv.extend(["--sig", args["sig"]])
+        if args.get("time"):
+            argv.extend(["--time", args["time"]])
+        argv.extend(["--format", "json"])
+        return argv
+    if name == "tbf_cdc":
+        argv = base + ["verify", "cdc", tb, "--sim", "forkline", "--workdir", workdir]
+        _extend_flags(argv, args)
+        for rc in args.get("related_clocks") or []:
+            argv.extend(["--related-clocks", str(rc)])
+        if args.get("sdc"):
+            argv.extend(["--sdc", str(args["sdc"])])
+        for w in args.get("waive") or []:
+            argv.extend(["--waive", str(w)])
+        if args.get("async_inputs"):
+            argv.append("--async-inputs")
+        argv.extend(["--format", "json"])
+        return argv
+    if name == "tbf_chaos":
+        argv = base + ["verify", "chaos", tb, "--sim", "forkline", "--workdir", workdir]
+        _extend_flags(argv, args)
+        if args.get("scope"):
+            argv.extend(["--scope", str(args["scope"])])
+        if args.get("at"):
+            argv.extend(["--at", str(args["at"])])
+        if args.get("stop_time"):
+            argv.extend(["--stop-time", str(args["stop_time"])])
+        if "xprop" in args:
+            argv.append("--xprop" if args["xprop"] else "--no-xprop")
+        if args.get("rdw"):
+            argv.append("--rdw")
+        if args.get("seeds") is not None:
+            argv.extend(["--seeds", str(args["seeds"])])
+        argv.extend(["--format", "json"])
+        return argv
+    if name == "tbf_fuzz":
+        argv = base + ["verify", "fuzz", tb, "--sim", str(sim or "forkline"), "--workdir", workdir]
+        _extend_flags(argv, args)
+        if args.get("budget"):
+            argv.extend(["--budget", str(args["budget"])])
+        if args.get("iterations") is not None:
+            argv.extend(["--iterations", str(args["iterations"])])
+        if args.get("seed") is not None:
+            argv.extend(["--seed", str(args["seed"])])
+        if args.get("clock"):
+            argv.extend(["--clock", str(args["clock"])])
+        if args.get("reset"):
+            argv.extend(["--reset", str(args["reset"])])
+        if args.get("xguard"):
+            argv.append("--xguard")
+        if args.get("target"):
+            argv.extend(["--target", str(args["target"])])
+        if args.get("emit_tb"):
+            argv.extend(["--emit-tb", str(args["emit_tb"])])
+        if args.get("oracle"):
+            argv.extend(["--oracle", str(args["oracle"])])
+        argv.extend(["--format", "json"])
+        return argv
+    if name == "tbf_rewind":
+        argv = base + ["verify", "rewind", tb, "--sim", sim, "--workdir", workdir]
+        _extend_flags(argv, args)
+        if args.get("stop_time"):
+            argv.extend(["--stop-time", str(args["stop_time"])])
+        argv.extend(["--format", "json"])
+        return argv
+    if name == "tbf_slice":
+        argv = base + ["verify", "slice", tb, "--sim", "forkline", "--workdir", workdir, "--sig", str(args["sig"])]
+        _extend_flags(argv, args)
+        if args.get("at"):
+            argv.extend(["--at", str(args["at"])])
+        if args.get("stop_time"):
+            argv.extend(["--stop-time", str(args["stop_time"])])
+        if args.get("depth") is not None:
+            argv.extend(["--depth", str(args["depth"])])
+        argv.extend(["--format", "json"])
+        return argv
+    if name == "tbf_fix":
+        argv = base + ["verify", "fix", tb, "--sim", "forkline", "--workdir", workdir]
+        _extend_flags(argv, args)
+        if args.get("scope"):
+            argv.extend(["--scope", str(args["scope"])])
+        if args.get("stop_time"):
+            argv.extend(["--stop-time", str(args["stop_time"])])
+        if args.get("psl"):
+            argv.append("--psl")
+        if args.get("prove"):
+            argv.append("--prove")
+        if args.get("cycles") is not None:
+            argv.extend(["--cycles", str(args["cycles"])])
+        if args.get("solver"):
+            argv.extend(["--solver", str(args["solver"])])
+        argv.extend(["--format", "json"])
+        return argv
+    if name == "tbf_formal":
+        argv = base + ["verify", "formal", "--sim", "forkline", "--top", tb, "--workdir", workdir]
+        _extend_flags(argv, args)
+        if args.get("psl"):
+            argv.append("--psl")
+        if args.get("prove"):
+            argv.append("--prove")
+        if args.get("cycles") is not None:
+            argv.extend(["--cycles", str(args["cycles"])])
+        if args.get("clock"):
+            argv.extend(["--clock", str(args["clock"])])
+        if args.get("target"):
+            argv.extend(["--target", str(args["target"])])
+        if args.get("solver"):
+            argv.extend(["--solver", str(args["solver"])])
+        if args.get("verify_witness"):
+            argv.append("--verify-witness")
+        argv.extend(["--format", "json"])
+        return argv
+    if name == "tbf_eq":
+        argv = base + [
+            "verify",
+            "eq",
+            "--sim",
+            "forkline",
+            "--ref",
+            str(args["ref"]),
+            "--impl",
+            str(args["impl"]),
+            "--workdir",
+            workdir,
+        ]
+        _extend_flags(argv, args)
+        if args.get("cycles") is not None:
+            argv.extend(["--cycles", str(args["cycles"])])
+        if args.get("prove"):
+            argv.append("--prove")
+        for port in args.get("output") or []:
+            argv.extend(["--output", str(port)])
+        if args.get("clock"):
+            argv.extend(["--clock", str(args["clock"])])
+        if args.get("solver"):
+            argv.extend(["--solver", str(args["solver"])])
+        argv.extend(["--format", "json"])
+        return argv
+    if name == "tbf_signoff":
+        argv = base + ["verify", "signoff", tb, "--workdir", workdir]
+        _extend_flags(argv, args)
+        if args.get("dut_top"):
+            argv.extend(["--dut-top", str(args["dut_top"])])
+        if args.get("sims"):
+            argv.extend(["--sims", str(args["sims"])])
+        if args.get("stages"):
+            argv.extend(["--stages", str(args["stages"])])
+        if args.get("repeat") is not None:
+            argv.extend(["--repeat", str(args["repeat"])])
+        if args.get("min_score") is not None:
+            argv.extend(["--min-score", str(args["min_score"])])
+        if args.get("budget") is not None:
+            argv.extend(["--budget", str(args["budget"])])
+        if args.get("chaos_seeds") is not None:
+            argv.extend(["--chaos-seeds", str(args["chaos_seeds"])])
+        if args.get("rdw"):
+            argv.append("--rdw")
+        if args.get("formal_cycles") is not None:
+            argv.extend(["--formal-cycles", str(args["formal_cycles"])])
+        if args.get("prove"):
+            argv.append("--prove")
+        if args.get("solver"):
+            argv.extend(["--solver", str(args["solver"])])
+        for grp in args.get("related_clocks") or []:
+            argv.extend(["--related-clocks", str(grp)])
+        if args.get("sdc"):
+            argv.extend(["--sdc", str(args["sdc"])])
+        for rule in args.get("waive") or []:
+            argv.extend(["--waive", str(rule)])
+        if args.get("stop_time"):
+            argv.extend(["--stop-time", str(args["stop_time"])])
+        if args.get("fail_fast"):
+            argv.append("--fail-fast")
+        if args.get("require_multi_sim"):
+            argv.append("--require-multi-sim")
+        if args.get("strict_stages"):
+            argv.append("--strict-stages")
+        argv.extend(["--format", str(args.get("format") or "llm")])
         return argv
     raise ArgError(f"unknown tool {name!r}")
 

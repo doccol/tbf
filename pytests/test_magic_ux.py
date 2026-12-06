@@ -286,16 +286,23 @@ def test_watch_affected_benches_dag_filter(tmp_path: Path) -> None:
 
 
 def test_env_doctor_diagnostics_fields() -> None:
-    """`tbf env doctor --format json` exposes probe, viewers, nvc_lib, and hints cleanly."""
+    """`tbf env doctor --format json` exposes probe, osvvm, viewers, nvc_lib, and hints cleanly."""
     import json
+    import shutil
 
     proc = run_tbf(["env", "doctor", "--format", "json"])
     assert proc.returncode == 0, proc.stdout + proc.stderr
     data = json.loads(proc.stdout)
     assert "sims" in data and "netlist" in data
     assert "probe" in data and "available" in data["probe"]
+    assert "osvvm" in data and "available" in data["osvvm"]
     assert "viewers" in data and "surfer" in data["viewers"]
     assert "nvc_lib" in data and "ok" in data["nvc_lib"]
+    if shutil.which("nvc"):
+        assert data["nvc_lib"]["ok"] is True
+    fl = data["sims"].get("forkline") or {}
+    if fl.get("available"):
+        assert "tbf_abi_v1" in fl
     assert "hints" in data and isinstance(data["hints"], list)
 
 

@@ -47,12 +47,14 @@ from tbf._common import (
 )
 
 from . import flake
-from .cache import CompileCacheError, ensure_elab, ensure_lib, install_elab, lib_key, sim_version
+from .cache import CompileCacheError, clear_local_tbf_lib, ensure_elab, ensure_ext_lib, ensure_lib, install_elab, lib_key, sim_version
+from .compile_diag import is_sim_crash_output
 from .cone import attach_sidecars, cone_section, parse_xguard_trip, xguard_section
 from .legacy import is_legacy_bench, write_legacy_summary
 from .foreign_assert import allow_assert_requested, apply_foreign_asserts
+from .osvvm import find_osvvm_dir, osvvm_sources, uses_osvvm
 from .sources import tb_dag, tb_sources
-from .workspace import discover_benches, entity_in_file, load_workspace_config
+from .workspace import discover_benches, entity_in_file, interpolate_vars, load_workspace_config
 from .commands import (
     _GUI_MARGIN_NS,
     _WAVE_FAIL_ONLY,
@@ -99,8 +101,18 @@ from .commands import (
     _wave_arg,
     _wave_artifact,
     build_viewer_command,
+    cmd_cdc,
+    cmd_chaos,
+    cmd_close,
+    cmd_diff,
+    cmd_eq,
+    cmd_fix,
     cmd_gate,
+    cmd_hw_replay,
+    cmd_mine,
     cmd_probe,
+    cmd_signoff,
+    cmd_slice,
     cmd_xsim,
     clip_events_for_fail,
     cone_signals,
@@ -189,10 +201,14 @@ def _resolve_run_paths(args: argparse.Namespace, start_cwd: Path) -> None:
     spec = getattr(args, "spec", None)
     if isinstance(spec, str) and spec:
         args.spec = _resolve_user_path(spec, start_cwd)
-    for key in ("rig", "flows", "path", "export_sim", "formal_vhd"):
+    for key in ("rig", "flows", "path", "export_sim", "formal_vhd", "cobertura", "cover_spec", "html", "exclude_file", "relative", "summary", "sdc", "emit_tb", "emit_wave", "cov", "capture", "emit_hw_monitor", "btor2", "out_dir"):
         value = getattr(args, key, None)
         if isinstance(value, str) and value:
             setattr(args, key, _resolve_user_path(value, start_cwd))
+    for list_key in ("merge", "ncdb"):
+        items = getattr(args, list_key, None)
+        if items:
+            setattr(args, list_key, [_resolve_user_path(item, start_cwd) for item in items if item])
     if getattr(args, "dut_files", None):
         args.dut_files = [_resolve_user_path(item, start_cwd) for item in args.dut_files]
     entity = getattr(args, "entity", None)
@@ -312,6 +328,24 @@ def _adjust_run_argv(
                 if arg == "-do" and idx + 1 < len(out):
                     out[idx + 1] = f"run {stop_time}; quit -f"
                     break
+    elif sim_name == "forkline":
+        if stop_time:
+            replaced = False
+            for idx, arg in enumerate(out):
+                if arg == "--stop" and idx + 1 < len(out):
+                    out[idx + 1] = stop_time
+                    replaced = True
+                    break
+                if arg.startswith("--stop="):
+                    out[idx] = f"--stop={stop_time}"
+                    replaced = True
+                    break
+            if not replaced:
+                if "sim" in out:
+                    idx = out.index("sim") + 1
+                    out[idx:idx] = ["--stop", stop_time]
+                else:
+                    out.extend(["--stop", stop_time])
     if wave:
         out = _inject_wave_flags(sim_name, out, wave)
     return out
@@ -326,6 +360,7 @@ def _work_commands(
     workdir: str | Path | None = None,
     *,
     extra_libs: list[tuple[str, str]] | None = None,
+    extra_lib_dirs: list[tuple[str, Path]] | None = None,
     legacy: bool = False,
     stop_time: str | None = None,
 ) -> tuple[list[list[str]], list[str]]:
@@ -341,6 +376,10 @@ def _work_commands(
         pflags = [f"-P{lib_dir}"] if lib_dir is not None else ["-P."]
         if extra_libs and "-P." not in pflags:
             pflags.append("-P.")
+        for _ext_lib, ext_dir in extra_lib_dirs or []:
+            pflag = f"-P{ext_dir}"
+            if pflag not in pflags:
+                pflags.append(pflag)
         cmds = list(vendor_cmds)
         for lib_name, src in extra_libs or []:
             cmds.append(
@@ -369,8 +408,10 @@ def _work_commands(
     if sim.name in ("nvc", "fork"):
         lib_path = str(lib_dir) if lib_dir is not None else "."
         lflags = ["-L", lib_path, "-L", "tbf"]
-        if extra_libs and lib_path != ".":
+        if (extra_libs or extra_lib_dirs) and lib_path != ".":
             lflags = ["-L", ".", *lflags]
+        for _ext_lib, ext_dir in extra_lib_dirs or []:
+            lflags.extend(["-L", str(ext_dir)])
         base = [binary, "--std=2008"]
         cmds = list(vendor_cmds)
         for lib_name, src in extra_libs or []:
@@ -385,6 +426,9 @@ def _work_commands(
         cover = str(getattr(sim, "cover", "") or "")
         if cover:
             elab.append(f"--cover={cover}")
+            cover_spec = str(getattr(sim, "cover_spec", "") or "")
+            if cover_spec:
+                elab.append(f"--cover-spec={cover_spec}")
             elab.append(f"--cover-file={top}.ncdb")
         elab.extend(_generic_args(generics))
         elab.append(top)
@@ -418,6 +462,10 @@ def _work_commands(
                 [vmap, "work", "work"],
             ]
         seen_libs: set[str] = set()
+        for lib_name, ext_dir in extra_lib_dirs or []:
+            if lib_name not in seen_libs:
+                seen_libs.add(lib_name)
+                cmds.append([vmap, lib_name, str(Path(ext_dir) / lib_name)])
         for lib_name, _src in extra_libs or []:
             if lib_name not in seen_libs:
                 seen_libs.add(lib_name)
@@ -456,6 +504,7 @@ class _CachedSim(Sim):
         *,
         skip_compile: bool = False,
         extra_libs: list[tuple[str, str]] | None = None,
+        extra_lib_dirs: list[tuple[str, Path]] | None = None,
         legacy: bool = False,
         stop_time: str | None = None,
     ) -> None:
@@ -463,10 +512,13 @@ class _CachedSim(Sim):
         self._lib_dir = lib_dir
         self._skip_compile = skip_compile
         self._extra_libs = extra_libs
+        self._extra_lib_dirs = extra_lib_dirs
         self._legacy = legacy
         self._stop_time = stop_time
         self.name = inner.name
         self.binary = inner.binary
+        self.cover = getattr(inner, "cover", None)
+        self.cover_spec = getattr(inner, "cover_spec", None)
 
     def available(self) -> bool:
         return self._inner.available()
@@ -485,6 +537,7 @@ class _CachedSim(Sim):
             self._lib_dir,
             workdir=workdir,
             extra_libs=self._extra_libs,
+            extra_lib_dirs=self._extra_lib_dirs,
             legacy=self._legacy,
             stop_time=self._stop_time,
         )
@@ -499,6 +552,7 @@ class _CachedSim(Sim):
             self._lib_dir,
             workdir=workdir,
             extra_libs=self._extra_libs,
+            extra_lib_dirs=self._extra_lib_dirs,
             legacy=self._legacy,
             stop_time=self._stop_time,
         )
@@ -508,8 +562,16 @@ class _CachedSim(Sim):
 class _DirectForklineSim(Sim):
     """Session adapter that stages tbf sources and lets ``forkline sim`` run directly."""
 
-    def __init__(self, inner: Sim) -> None:
+    def __init__(
+        self,
+        inner: Sim,
+        *,
+        stop_time: str | None = None,
+        extra_libs: list[tuple[str, str]] | None = None,
+    ) -> None:
         self._inner = inner
+        self._stop_time = stop_time
+        self._extra_libs = extra_libs
         self.name = inner.name
         self.binary = inner.binary
 
@@ -520,15 +582,53 @@ class _DirectForklineSim(Sim):
         return self._inner.env(workdir)
 
     def compile(self, workdir, tbf_sources, extra_sources, top, generics=None):
-        self._inner.stage_sources(workdir, tbf_sources, extra_sources)
+        self._inner.stage_sources(workdir, tbf_sources, extra_sources, extra_libs=self._extra_libs)
         return []
 
     def run_cmd(self, workdir, top, generics=None):
-        return self._inner.run_cmd(workdir, top, generics)
+        return _adjust_run_argv(
+            "forkline",
+            self._inner.run_cmd(workdir, top, generics),
+            stop_time=self._stop_time,
+            wave=_wave_arg("forkline", workdir),
+        )
 
 
 _G_DATA_DIR_GENERIC = re.compile(r"\bg_DATA_DIR\s*:\s*string\b", re.IGNORECASE)
 _RUNNER_CFG_GENERIC = re.compile(r"\brunner_cfg\s*:\s*string\b(?![^;)]*:=)", re.IGNORECASE)
+_RUNNER_CFG_DEFAULT_GENERIC = re.compile(r"\brunner_cfg\s*:\s*string\s*:=\s*runner_cfg_default\b", re.IGNORECASE)
+_TB_PATH_GENERIC = re.compile(r"\btb_path\s*:\s*string\b(?![^;)]*:=)", re.IGNORECASE)
+
+
+def _find_tb_source_file(sources: list[str], top: str = "") -> Path | None:
+    """Locate the VHDL file declaring ``entity <top>`` (else None)."""
+    top_name = str(top or "").strip()
+    if top_name:
+        ent_re = re.compile(rf"\bentity\s+{re.escape(top_name)}\s+is\b", re.IGNORECASE)
+        for src in sources:
+            path = Path(src)
+            if not path.is_file():
+                continue
+            cleaned = re.sub(r"--[^\n]*", "", path.read_text(encoding="utf-8", errors="replace"))
+            if ent_re.search(cleaned):
+                return path
+    return None
+
+
+def _entity_blocks(cleaned_vhdl: str) -> list[str]:
+    """Return lowercase/raw entity declaration slices up to their closing ``end``."""
+    blocks: list[str] = []
+    for m in re.finditer(r"\bentity\s+([A-Za-z_]\w*)\s+is\b", cleaned_vhdl, re.IGNORECASE):
+        ent = m.group(1)
+        end_m = re.search(rf"\bend\s+(?:entity\s+)?(?:{re.escape(ent)}\b)?\s*;", cleaned_vhdl[m.end():], re.IGNORECASE)
+        end_pos = (m.end() + end_m.end()) if end_m else (m.end() + 800)
+        blocks.append(cleaned_vhdl[m.start():end_pos])
+    return blocks
+
+
+def _vunit_cfg_escape(value: str) -> str:
+    """Escape commas and colons per VUnit runner_cfg string convention."""
+    return str(value).replace(",", ",,").replace(":", "::")
 
 
 def _tb_declares_generic(sources: list[str], generic_name: str) -> bool:
@@ -558,7 +658,7 @@ def _tb_declares_data_dir(sources: list[str]) -> bool:
 
 def _apply_data_dir(sources: list[str], generics: dict[str, str]) -> dict[str, str]:
     """Inject repo ``lib/tbf/data/`` when the bench declares ``g_DATA_DIR``."""
-    if "g_DATA_DIR" in generics:
+    if any(k.lower() == "g_data_dir" for k in generics):
         return generics
     if not _tb_declares_data_dir(sources):
         return generics
@@ -568,17 +668,61 @@ def _apply_data_dir(sources: list[str], generics: dict[str, str]) -> dict[str, s
     return updated
 
 
-def _apply_runner_cfg(sources: list[str], generics: dict[str, str]) -> dict[str, str]:
-    """Inject ``runner_cfg=""`` when a VUnit bench declares ``runner_cfg : string`` without default."""
+def _apply_tb_path(
+    sources: list[str],
+    generics: dict[str, str],
+    *,
+    top: str = "",
+) -> dict[str, str]:
+    """Inject ``tb_path`` pointing to the testbench directory when declared without default."""
+    if any(k.lower() == "tb_path" for k in generics):
+        return generics
+    ordered_srcs: list[str] = list(sources)
+    tb_file = _find_tb_source_file(sources, top)
+    if tb_file is not None:
+        ordered_srcs = [str(tb_file), *[s for s in sources if Path(s) != tb_file]]
+    for src in ordered_srcs:
+        path = Path(src)
+        if not path.is_file():
+            continue
+        cleaned = re.sub(r"--[^\n]*", "", path.read_text(encoding="utf-8", errors="replace"))
+        if any(_TB_PATH_GENERIC.search(blk) for blk in _entity_blocks(cleaned)):
+            return {**generics, "tb_path": path.parent.resolve().as_posix().rstrip("/") + "/"}
+    return generics
+
+
+def _apply_runner_cfg(
+    sources: list[str],
+    generics: dict[str, str],
+    *,
+    top: str = "",
+    workdir: Path | None = None,
+) -> dict[str, str]:
+    """Inject VUnit ``runner_cfg`` with ``output path`` and ``tb path`` when appropriate."""
     if any(k.lower() == "runner_cfg" for k in generics):
         return generics
-    for src in sources:
+    ordered_srcs: list[str] = list(sources)
+    tb_file = _find_tb_source_file(sources, top)
+    if tb_file is not None:
+        ordered_srcs = [str(tb_file), *[s for s in sources if Path(s) != tb_file]]
+    for src in ordered_srcs:
         path = Path(src)
         if not path.is_file():
             continue
         text = re.sub(r"--[^\n]*", "", path.read_text(encoding="utf-8", errors="replace"))
-        if _RUNNER_CFG_GENERIC.search(text):
-            return {**generics, "runner_cfg": "active python runner : false"}
+        needs_cfg = bool(_RUNNER_CFG_GENERIC.search(text)) or (
+            bool(_RUNNER_CFG_DEFAULT_GENERIC.search(text))
+            and bool(re.search(r"\b(?:tb_path|output_path)\s*\(", text, re.IGNORECASE))
+        )
+        if needs_cfg:
+            tb_dir = path.parent.resolve().as_posix().rstrip("/") + "/"
+            out_dir = workdir.resolve().as_posix().rstrip("/") + "/" if workdir is not None else "./"
+            cfg_val = (
+                "active python runner : false"
+                f",output path : {_vunit_cfg_escape(out_dir)}"
+                f",tb path : {_vunit_cfg_escape(tb_dir)}"
+            )
+            return {**generics, "runner_cfg": cfg_val}
     return generics
 
 
@@ -643,7 +787,14 @@ def _uses_cosim(sources: list[str]) -> bool:
     return False
 
 
-def _stream(cmd: list[str], cwd: Path, env: dict[str, str], *, echo: bool) -> tuple[int, str]:
+def _stream(
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    *,
+    echo: bool,
+    timeout: float | None = None,
+) -> tuple[int, str]:
     extra: dict[str, object] = {}
     try:
         from tbf.ckpt import pass_fds_from_env
@@ -669,11 +820,43 @@ def _stream(cmd: list[str], cwd: Path, env: dict[str, str], *, echo: bool) -> tu
     chunks: list[str] = []
     assert proc.stdout is not None
     hide_banner = not os.environ.get("TBF_SHOW_BANNER")
-    for line in proc.stdout:
-        if echo and not (hide_banner and is_vendor_banner(line)):
-            sys.stdout.write(line)
-        chunks.append(line)
-    return proc.wait(), "".join(chunks)
+    if timeout is None:
+        for line in proc.stdout:
+            if echo and not (hide_banner and is_vendor_banner(line)):
+                sys.stdout.write(line)
+            chunks.append(line)
+        return proc.wait(), "".join(chunks)
+
+    def _pump() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if echo and not (hide_banner and is_vendor_banner(line)):
+                sys.stdout.write(line)
+            chunks.append(line)
+
+    reader = threading.Thread(target=_pump, daemon=True)
+    reader.start()
+    timed_out = False
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        proc.kill()
+        try:
+            rc = proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            rc = 124
+    reader.join(timeout=2)
+    text = "".join(chunks)
+    if timed_out:
+        msg = f"tbf: timeout after {timeout:g}s"
+        if echo:
+            sys.stderr.write(msg + "\n")
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += msg + "\n"
+        return 124, text
+    return rc, text
 
 
 # Questa/vsim prints a ~15-line "// Questa ... Copyright ... SISW" license
@@ -738,6 +921,7 @@ def merge_runner_keys(
     error: str | None = None,
     log_text: str | None = None,
     sources: list[str] | None = None,
+    cobertura_info: dict | None = None,
 ) -> dict:
     """Rewrite ``tbf_summary.json`` with runner keys, preserving VHDL fields.
 
@@ -782,6 +966,11 @@ def merge_runner_keys(
     }
     if compile_log_path.is_file():
         artifacts["compile_log"] = str(compile_log_path)
+    if cobertura_info:
+        if cobertura_info.get("cobertura"):
+            artifacts["cobertura"] = str(cobertura_info["cobertura"])
+        if cobertura_info.get("summary") is not None:
+            data["code_coverage"] = cobertura_info["summary"]
     data["artifacts"] = artifacts
     data["runner"] = "tbf-cli"
     attach_fail_events(data, workdir)
@@ -867,8 +1056,10 @@ def _run_plain(
     echo: bool,
     elab_dir: Path | None = None,
     extra_libs: list[tuple[str, str]] | None = None,
+    extra_lib_dirs: list[tuple[str, Path]] | None = None,
     legacy: bool = False,
     stop_time: str | None = None,
+    timeout_s: float | None = None,
 ) -> tuple[int, str]:
     env = sim.env(str(workdir))
     if elab_dir is not None:
@@ -882,6 +1073,7 @@ def _run_plain(
             lib_dir,
             workdir=workdir,
             extra_libs=extra_libs,
+            extra_lib_dirs=extra_lib_dirs,
             legacy=legacy,
             stop_time=stop_time,
         )
@@ -889,9 +1081,17 @@ def _run_plain(
     elif lib_dir is None:
         _invalidate_elab_marker(workdir)
         if getattr(sim, "name", None) == "forkline" and not os.environ.get("TBF_FORKLINE_CHECK"):
-            sim.stage_sources(str(workdir), default_tbf_sources(), sources)
-            commands = [sim.run_cmd(str(workdir), top, generics)]
-        elif extra_libs:
+            sim.stage_sources(str(workdir), default_tbf_sources(), sources, extra_libs=extra_libs)
+            commands = [
+                _adjust_run_argv(
+                    "forkline",
+                    sim.run_cmd(str(workdir), top, generics),
+                    legacy=legacy,
+                    stop_time=stop_time,
+                    wave=_wave_arg("forkline", workdir),
+                )
+            ]
+        elif extra_libs or extra_lib_dirs:
             tbf_cmds = _work_tbf_nocache_cmds(sim, default_tbf_sources(), workdir)
             compile_cmds, run = _work_commands(
                 sim,
@@ -901,6 +1101,7 @@ def _run_plain(
                 None,
                 workdir=workdir,
                 extra_libs=extra_libs,
+                extra_lib_dirs=extra_lib_dirs,
                 legacy=legacy,
                 stop_time=stop_time,
             )
@@ -918,6 +1119,7 @@ def _run_plain(
             )
     else:
         _invalidate_elab_marker(workdir)
+        clear_local_tbf_lib(workdir, sim)
         compile_cmds, run = _work_commands(
             sim,
             sources,
@@ -926,6 +1128,7 @@ def _run_plain(
             lib_dir,
             workdir=workdir,
             extra_libs=extra_libs,
+            extra_lib_dirs=extra_lib_dirs,
             legacy=legacy,
             stop_time=stop_time,
         )
@@ -935,7 +1138,7 @@ def _run_plain(
         if index == len(commands) - 1 and getattr(sim, "name", None) == "fork":
             from tbf_cosim.shm import reset_default_hal_shm
             reset_default_hal_shm()
-        rc, text = _stream(cmd, workdir, env, echo=echo)
+        rc, text = _stream(cmd, workdir, env, echo=echo, timeout=timeout_s)
         output.append(text)
         if rc != 0:
             if index == len(commands) - 1:
@@ -945,7 +1148,8 @@ def _run_plain(
                 and index == len(commands) - 1
                 and "error[E_" in text
             )
-            kind = 2 if (index != len(commands) - 1 or is_forkline_compile_err) else 1
+            is_crash = is_sim_crash_output(text) or rc == 124
+            kind = 2 if (index != len(commands) - 1 or is_forkline_compile_err or is_crash) else 1
             blob = "".join(output)
             if kind == 2:
                 _write_compile_log(workdir, blob, cmd)
@@ -983,6 +1187,7 @@ def _run_cosim(
     handlers: list[str] | None = None,
     elab_dir: Path | None = None,
     extra_libs: list[tuple[str, str]] | None = None,
+    extra_lib_dirs: list[tuple[str, Path]] | None = None,
     legacy: bool = False,
     stop_time: str | None = None,
 ) -> tuple[int, str]:
@@ -995,6 +1200,8 @@ def _run_cosim(
         _seed_cover_db(sim, elab_dir, workdir, top)
     else:
         _invalidate_elab_marker(workdir)
+        if lib_dir is not None:
+            clear_local_tbf_lib(workdir, sim)
     bound: Sim
     if lib_dir is not None:
         bound = _CachedSim(
@@ -1002,12 +1209,13 @@ def _run_cosim(
             lib_dir,
             skip_compile=elab_dir is not None,
             extra_libs=extra_libs,
+            extra_lib_dirs=extra_lib_dirs,
             legacy=legacy,
             stop_time=stop_time,
         )
         tbf: list[str] | None = []
     elif getattr(sim, "name", None) == "forkline" and not os.environ.get("TBF_FORKLINE_CHECK"):
-        bound = _DirectForklineSim(sim)
+        bound = _DirectForklineSim(sim, stop_time=stop_time, extra_libs=extra_libs)
         tbf = None
     else:
         bound = sim
@@ -1033,7 +1241,7 @@ def _run_cosim(
             sys.stderr.write("\n")
     blob = result.stdout + "\n" + result.stderr
     is_forkline_compile_err = getattr(sim, "name", None) == "forkline" and "error[E_" in blob
-    if not result.compile_ok or result.timed_out or is_forkline_compile_err:
+    if not result.compile_ok or result.timed_out or is_forkline_compile_err or is_sim_crash_output(blob):
         return 2, blob
     failed = (
         result.returncode not in (0, None)
@@ -1056,6 +1264,7 @@ def _publish(
     error: str | None,
     log_text: str | None = None,
     sources: list[str] | None = None,
+    cobertura_info: dict | None = None,
 ) -> None:
     command = repro_cmd(args.tb, args.sim, list(args.generic), list(args.src), netlist=getattr(args, 'netlist', None), netlist_entity=getattr(args, 'netlist_entity', None))
     try:
@@ -1073,6 +1282,7 @@ def _publish(
             error=error,
             log_text=log_text,
             sources=sources,
+            cobertura_info=cobertura_info,
         )
     else:
         data = {
@@ -1208,9 +1418,9 @@ def _split_vunit_compat_sources(
                 except OSError:
                     continue
                 if re.search(
-                    r"^\s*library\s+vunit_lib\s*;",
+                    r"\blibrary\s+[^;]*\bvunit_lib\b[^;]*;",
                     re.sub(r"--[^\n]*", "", txt),
-                    re.IGNORECASE | re.MULTILINE,
+                    re.IGNORECASE,
                 ):
                     uses_vunit = True
                     break
@@ -1237,6 +1447,32 @@ def _split_vunit_compat_sources(
     return work, extra
 
 
+def _prepare_bench_workdir(args: argparse.Namespace, target_wd: Path) -> None:
+    """Create ``target_wd`` and apply per-bench ``mkdir`` and ``stage_files`` entries."""
+    target_wd.mkdir(parents=True, exist_ok=True)
+    ctx = getattr(args, "_bench_workdir_ctx", None)
+    if not (isinstance(ctx, tuple) and len(ctx) == 3):
+        return
+    bench_cfg, ws_root, tb_dir = ctx
+    if bench_cfg is None:
+        return
+    for raw_dir in bench_cfg.mkdir:
+        expanded = interpolate_vars(raw_dir, root=ws_root, tb_dir=tb_dir, workdir=target_wd)
+        if not expanded:
+            continue
+        target_dir = Path(expanded) if Path(expanded).is_absolute() else (target_wd / expanded)
+        target_dir.mkdir(parents=True, exist_ok=True)
+    for raw_stage in bench_cfg.stage_files:
+        expanded = interpolate_vars(raw_stage, root=ws_root, tb_dir=tb_dir, workdir=target_wd)
+        if not expanded:
+            continue
+        src_stage = Path(expanded) if Path(expanded).is_absolute() else (ws_root / expanded)
+        if src_stage.is_file():
+            dst_stage = target_wd / src_stage.name
+            if not dst_stage.exists() or dst_stage.stat().st_mtime < src_stage.stat().st_mtime:
+                shutil.copy2(src_stage, dst_stage)
+
+
 def _prepare_run(args: argparse.Namespace) -> tuple[Sim, list[str], dict[str, str], Path, str, Path | None, int]:
     """Resolve the simulator, sources, and cached library once for this invocation."""
     started = time.perf_counter()
@@ -1254,31 +1490,35 @@ def _prepare_run(args: argparse.Namespace) -> tuple[Sim, list[str], dict[str, st
         else:
             print(f"simulator {args.sim} is not available ({sim.binary})", file=sys.stderr)
         raise SystemExit(2)
+    want_cover_flag = bool(getattr(args, "cover", False))
+    want_cover_spec = getattr(args, "cover_spec", None)
+    want_cobertura = getattr(args, "cobertura", None)
     if args.sim == "forkline":
         blocked = []
-        if getattr(args, "cover", False):
-            blocked.append("--cover")
+        if want_cover_spec:
+            blocked.append("--cover-spec")
         if getattr(args, "netlist", None):
             blocked.append("--netlist")
-        if getattr(args, "rewind", False):
-            blocked.append("--rewind")
-        if getattr(args, "wave", None) is not None:
-            blocked.append("--wave")
-        if getattr(args, "gui", False):
-            blocked.append("--gui")
-        if getattr(args, "triage", False):
-            blocked.append("--triage")
         if blocked:
             print(
                 "tbf: " + " ".join(blocked) + " is not supported on the forkline candidate",
                 file=sys.stderr,
             )
             raise SystemExit(2)
-    if getattr(args, "cover", False):
+    if want_cover_flag or want_cover_spec or want_cobertura:
         if args.sim in ("nvc", "fork"):
+            args.cover = True
             sim.cover = "statement,branch,toggle"
+            if want_cover_spec:
+                spec_path = Path(want_cover_spec).resolve()
+                if not spec_path.is_file():
+                    print(f"tbf: missing --cover-spec file: {spec_path}", file=sys.stderr)
+                    raise SystemExit(2)
+                sim.cover_spec = str(spec_path)
+        elif args.sim == "forkline":
+            args.cover = True
         else:
-            print("tbf: --cover is only supported on nvc and fork", file=sys.stderr)
+            print("tbf: --cover is only supported on nvc, fork, and forkline", file=sys.stderr)
             raise SystemExit(2)
     accel = getattr(args, "accel", None) or os.environ.get("TBF_ACCEL", "auto")
     kind, warn = resolve_hal_kind(args.sim, accel, sim.binary)
@@ -1308,6 +1548,12 @@ def _prepare_run(args: argparse.Namespace) -> tuple[Sim, list[str], dict[str, st
     missing = [item for item in sources if not Path(item).is_file()]
     missing.extend(src for _lib, src in extra_libs if not Path(src).is_file())
     workdir = Path(args.workdir).resolve() if args.workdir else repo_root() / "build" / "tbf-run" / args.sim / args.tb
+    if args.sim == "forkline" and getattr(args, "cover", False):
+        sim.cov_out = f"{args.tb}.fcov.json"
+    if args.sim == "forkline":
+        woe_env = os.environ.get("TBF_FORKLINE_WAVE_ON_ERROR", "").strip()
+        if woe_env:
+            sim.wave_on_error = woe_env
     if missing:
         print("missing testbench source: " + ", ".join(missing), file=sys.stderr)
         wall_ms = int((time.perf_counter() - started) * 1000)
@@ -1318,14 +1564,76 @@ def _prepare_run(args: argparse.Namespace) -> tuple[Sim, list[str], dict[str, st
         explicit=bool(getattr(args, "legacy", False)),
     )
     ws_cfg = load_workspace_config(getattr(args, "_start_cwd", None))
-    args._stop_time = getattr(args, "stop_time", None) or ws_cfg.stop_time
+    bench_cfg = ws_cfg.bench_config(args.tb)
+    args._ws_root = ws_cfg.root
+    args._stop_time = (
+        getattr(args, "stop_time", None)
+        or (bench_cfg.stop_time if bench_cfg and bench_cfg.stop_time else None)
+        or ws_cfg.stop_time
+    )
+    yaml_allow = bench_cfg.allow_assert if (bench_cfg and bench_cfg.allow_assert is not None) else ws_cfg.allow_assert
     args._allow_assert = allow_assert_requested(
         flag=bool(getattr(args, "allow_assert", False)),
-        yaml_value=bool(getattr(ws_cfg, "allow_assert", False)),
+        yaml_value=bool(yaml_allow),
     )
     _execute._allow_assert = args._allow_assert  # type: ignore[attr-defined]
-    generics = _apply_runner_cfg(sources, _apply_data_dir(sources, _generics(args.generic)))
-    workdir.mkdir(parents=True, exist_ok=True)
+    if not getattr(args, "isolate_tests", False) and bench_cfg and bench_cfg.isolate_tests is True:
+        args.isolate_tests = True
+    cli_timeout = getattr(args, "timeout", None)
+    if cli_timeout is not None:
+        args._timeout_s = float(cli_timeout)
+    elif bench_cfg and bench_cfg.timeout_s is not None:
+        args._timeout_s = float(bench_cfg.timeout_s)
+    elif ws_cfg.timeout_s is not None:
+        args._timeout_s = float(ws_cfg.timeout_s)
+    else:
+        args._timeout_s = None
+
+    tb_file = _find_tb_source_file(sources, args.tb)
+    tb_dir = tb_file.parent.resolve() if tb_file is not None else ws_cfg.root
+    merged_generics: dict[str, str] = {}
+    if bench_cfg and bench_cfg.generics:
+        for gk, gv in bench_cfg.generics.items():
+            merged_generics[gk] = interpolate_vars(
+                gv, root=ws_cfg.root, tb_dir=tb_dir, workdir=workdir
+            )
+    merged_generics.update(_generics(args.generic))
+    generics = _apply_runner_cfg(
+        sources,
+        _apply_tb_path(sources, _apply_data_dir(sources, merged_generics), top=args.tb),
+        top=args.tb,
+        workdir=workdir,
+    )
+    args._bench_workdir_ctx = (bench_cfg, ws_cfg.root, tb_dir) if bench_cfg else None
+    _prepare_bench_workdir(args, workdir)
+
+    extra_lib_dirs: list[tuple[str, Path]] = []
+    if uses_osvvm([*sources, *(s for _l, s in extra_libs)]) and not any(
+        ln.lower() == "osvvm" for ln, _s in extra_libs
+    ):
+        osvvm_dir = find_osvvm_dir(ws_cfg, start_cwd=getattr(args, "_start_cwd", None))
+        if osvvm_dir is not None:
+            ov_srcs = [str(p) for p in osvvm_sources(osvvm_dir)]
+            if ov_srcs:
+                if args.sim != "forkline" and not getattr(args, "no_cache", False):
+                    try:
+                        ov_dir = ensure_ext_lib(sim, repo_root(), "osvvm", ov_srcs)
+                        extra_lib_dirs.append(("osvvm", ov_dir))
+                    except (OSError, RuntimeError, CompileCacheError) as exc:
+                        print(f"tbf osvvm cache: {exc}", file=sys.stderr)
+                        wall_ms = int((time.perf_counter() - started) * 1000)
+                        _publish(args, sim, workdir, wall_ms, "off", "FAIL", _clip(f"tbf osvvm cache: {exc}"))
+                        raise SystemExit(2) from exc
+                else:
+                    for ov_src in ov_srcs:
+                        extra_libs.append(("osvvm", ov_src))
+        else:
+            print(
+                "tbf: hint: OSVVM library not found; set TBF_OSVVM_DIR, add 'osvvm:' to .tbf.yaml, or install vunit_hdl",
+                file=sys.stderr,
+            )
+    args._extra_lib_dirs = extra_lib_dirs
+
     if not (
         getattr(args, "seeds", None)
         or getattr(args, "list_tests", False)
@@ -1391,8 +1699,10 @@ def _execute(
     handlers: list[str] | None = None,
     cache_root: Path | None = None,
     extra_libs: list[tuple[str, str]] | None = None,
+    extra_lib_dirs: list[tuple[str, Path]] | None = None,
     legacy: bool = False,
     stop_time: str | None = None,
+    timeout_s: float | None = None,
 ) -> tuple[int, str, int, str]:
     """Run one testbench. Returns ``(rc, output, wall_ms, cache_state)``."""
     started = time.perf_counter()
@@ -1411,6 +1721,7 @@ def _execute(
                 lib_dir,
                 workdir=wd,
                 extra_libs=extra_libs,
+                extra_lib_dirs=extra_lib_dirs,
                 legacy=legacy,
                 stop_time=stop_time,
             )
@@ -1418,7 +1729,15 @@ def _execute(
 
         try:
             elab_dir, hit = ensure_elab(
-                sim, cache_root, sources, top, generics, lib_dir, _cmds, extra_libs=extra_libs
+                sim,
+                cache_root,
+                sources,
+                top,
+                generics,
+                lib_dir,
+                _cmds,
+                extra_libs=extra_libs,
+                extra_lib_dirs=extra_lib_dirs,
             )
         except CompileCacheError as exc:
             output = str(exc)
@@ -1439,6 +1758,7 @@ def _execute(
                 handlers=handlers,
                 elab_dir=elab_dir,
                 extra_libs=extra_libs,
+                extra_lib_dirs=extra_lib_dirs,
                 legacy=legacy,
                 stop_time=stop_time,
             )
@@ -1449,8 +1769,10 @@ def _execute(
                 **kwargs,
                 elab_dir=elab_dir,
                 extra_libs=extra_libs,
+                extra_lib_dirs=extra_lib_dirs,
                 legacy=legacy,
                 stop_time=stop_time,
+                timeout_s=timeout_s,
             )
     try:
         rc, output = runner(sim, workdir, sources, top, generics, lib_dir, echo=echo)
@@ -1576,8 +1898,10 @@ def _run_seeds(
     name = args.seed_generic
     has_seed_gen = _tb_declares_generic(sources, name)
     extra_libs = getattr(args, "_extra_libs", None)
+    extra_lib_dirs = getattr(args, "_extra_lib_dirs", None)
     legacy = bool(getattr(args, "_is_legacy", False))
     stop_time = getattr(args, "_stop_time", None)
+    timeout_s = getattr(args, "_timeout_s", None)
     cache_root = None if getattr(args, "no_cache", False) else repo_root()
     echo = False
     try:
@@ -1597,13 +1921,24 @@ def _run_seeds(
                 lib_dir,
                 workdir=wd,
                 extra_libs=extra_libs,
+                extra_lib_dirs=extra_lib_dirs,
                 legacy=legacy,
                 stop_time=stop_time,
             )
             return compile_cmds
 
         try:
-            ensure_elab(sim, cache_root, sources, args.tb, generics, lib_dir, _pre_cmds, extra_libs=extra_libs)
+            ensure_elab(
+                sim,
+                cache_root,
+                sources,
+                args.tb,
+                generics,
+                lib_dir,
+                _pre_cmds,
+                extra_libs=extra_libs,
+                extra_lib_dirs=extra_lib_dirs,
+            )
         except (OSError, RuntimeError):
             pass
 
@@ -1630,8 +1965,10 @@ def _run_seeds(
             handlers=getattr(args, "handlers", None),
             cache_root=cache_root,
             extra_libs=extra_libs,
+            extra_lib_dirs=extra_lib_dirs,
             legacy=legacy,
             stop_time=stop_time,
+            timeout_s=timeout_s,
         )
         _record(args, sim, workdir, wall_ms, listed, rc, output)
         repro = repro_cmd(
@@ -1727,6 +2064,7 @@ def _discover_subtests(
 ) -> tuple[list[str], str]:
     """Return ``(test_names, mode)`` where ``mode`` is ``dynamic`` or ``static``."""
     disc_dir = base / "_discover"
+    _prepare_bench_workdir(args, disc_dir)
     _sync_run_cfg(disc_dir, args.tb, sources, discover=True)
     rc, output, _wall, _cs = _execute(
         sim,
@@ -1739,8 +2077,10 @@ def _discover_subtests(
         handlers=getattr(args, "handlers", None),
         cache_root=None if getattr(args, "no_cache", False) else repo_root(),
         extra_libs=getattr(args, "_extra_libs", None),
+        extra_lib_dirs=getattr(args, "_extra_lib_dirs", None),
         legacy=bool(getattr(args, "_is_legacy", False)),
         stop_time=getattr(args, "_stop_time", None),
+        timeout_s=getattr(args, "_timeout_s", None),
     )
     dynamic: list[str] = []
     seen_dyn: list[str] = []
@@ -1812,8 +2152,10 @@ def _run_isolated_tests(
     jobs = args.jobs if args.jobs is not None else _default_jobs()
     jobs = cap_jobs(args.sim, max(1, jobs))
     extra_libs = getattr(args, "_extra_libs", None)
+    extra_lib_dirs = getattr(args, "_extra_lib_dirs", None)
     legacy = bool(getattr(args, "_is_legacy", False))
     stop_time = getattr(args, "_stop_time", None)
+    timeout_s = getattr(args, "_timeout_s", None)
     cache_root = None if getattr(args, "no_cache", False) else repo_root()
     memo_on = False
     if _memo_enabled(args):
@@ -1828,6 +2170,7 @@ def _run_isolated_tests(
     def _one_test(test_name: str) -> dict:
         safe = re.sub(r"[^A-Za-z0-9_.-]", "_", test_name)
         wd = base / f"test_{safe}"
+        _prepare_bench_workdir(args, wd)
         _sync_run_cfg(
             wd,
             args.tb,
@@ -1896,8 +2239,10 @@ def _run_isolated_tests(
             handlers=getattr(args, "handlers", None),
             cache_root=cache_root,
             extra_libs=extra_libs,
+            extra_lib_dirs=extra_lib_dirs,
             legacy=legacy,
             stop_time=stop_time,
+            timeout_s=timeout_s,
         )
         _record(args, sim, wd, wall_ms, list(args.generic), rc, output)
         kind = _outcome(rc, wd, output)
@@ -2011,8 +2356,10 @@ def _fault_checks(
             handlers=getattr(args, "handlers", None),
             cache_root=None if getattr(args, "no_cache", False) else repo_root(),
             extra_libs=getattr(args, "_extra_libs", None),
+            extra_lib_dirs=getattr(args, "_extra_lib_dirs", None),
             legacy=bool(getattr(args, "_is_legacy", False)),
             stop_time=getattr(args, "_stop_time", None),
+            timeout_s=getattr(args, "_timeout_s", None),
         )
         _record(args, sim, workdir, wall_ms, listed, rc, output)
         kind = _outcome(rc, workdir, output)
@@ -2081,6 +2428,35 @@ def _export_pcapng(args, workdir) -> None:
     path = export_rmii_pcapng(workdir, dest, required=bool(dest))
     if path is not None and getattr(args, "format", "human") == "human":
         print(f"tbf: pcapng {path}")
+
+
+def _export_cobertura_run(args: argparse.Namespace, workdir: Path) -> dict | None:
+    """Export Cobertura XML from ``<top>.ncdb`` (or ``<top>.fcov.json`` on forkline) after a ``tbf run --cobertura``."""
+    dest = getattr(args, "cobertura", None)
+    if not dest:
+        return None
+    ext = "fcov.json" if getattr(args, "sim", None) == "forkline" else "ncdb"
+    ncdb = workdir / f"{args.tb}.{ext}"
+    if not ncdb.is_file():
+        cands = sorted(workdir.glob(f"*.{ext}"))
+        if not cands:
+            return None
+        ncdb = cands[0]
+    from .cover_code import export_cobertura, parse_cobertura_summary
+
+    rel_base = getattr(args, "_ws_root", None)
+    try:
+        xml_path = export_cobertura(
+            ncdb,
+            Path(dest),
+            sim=args.sim,
+            relative=Path(rel_base) if rel_base else None,
+        )
+        summary = parse_cobertura_summary(xml_path)
+    except Exception as exc:  # noqa: BLE001
+        print(f"tbf: cobertura export warning: {exc}", file=sys.stderr)
+        return None
+    return {"cobertura": str(xml_path), "summary": summary}
 
 
 def _memo_enabled(args) -> bool:
@@ -2181,6 +2557,10 @@ def _memo_static(args, sim, sources, generics, workdir, lib_dir, test_name: str 
     extra_files = list(getattr(args, "handlers", None) or [])
     for _lib_name, lib_src in getattr(args, "_extra_libs", None) or []:
         extra_files.append(lib_src)
+    for _lib_name, ext_dir in getattr(args, "_extra_lib_dirs", None) or []:
+        ok_marker = Path(ext_dir) / ".ok"
+        if ok_marker.is_file():
+            extra_files.append(str(ok_marker))
     static = _memo.static_inputs(
         root,
         sim=simd,
@@ -2500,147 +2880,9 @@ def _affected_skip(args) -> int | None:
 
 
 def _cmd_workspace_discover(args: argparse.Namespace) -> int:
-    start_cwd = getattr(args, "_start_cwd", None)
-    pattern = getattr(args, "tb", None) or "*"
-    benches = discover_benches(pattern, start_cwd=start_cwd)
-    fmt = getattr(args, "format", "human")
-    if getattr(args, "suite_list", False):
-        lines = [name for name, _p in benches]
-        data = {
-            "pattern": pattern,
-            "count": len(benches),
-            "benches": [{"tb": name, "path": str(path)} for name, path in benches],
-        }
-        emit_format(fmt, lines, data)
-        return 0
-    if not benches:
-        print(f"tbf: no testbenches matched {pattern!r}", file=sys.stderr)
-        return 2
-    jobs = args.jobs if getattr(args, "jobs", None) is not None else _default_jobs()
-    jobs = cap_jobs(args.sim, max(1, jobs))
-    try:
-        sim_obj = get_sim(args.sim)
-        if args.sim != "forkline" and not getattr(args, "no_cache", False) and sim_obj.available():
-            ensure_lib(sim_obj, repo_root())
-    except (KeyError, OSError, RuntimeError):
-        pass
+    from .commands.workspace_cmd import run_workspace_discover
 
-    def _run_bench(entry: tuple[str, Path]) -> dict:
-        tb_name, _tb_path = entry
-        sub_argv = [sys.executable, "-m", "tbf", "run", tb_name, "--sim", args.sim, "--format", "json"]
-        if getattr(args, "filter", None):
-            sub_argv.extend(["-k", args.filter])
-        if getattr(args, "keep_going", False):
-            sub_argv.append("--keep-going")
-        if getattr(args, "legacy", False):
-            sub_argv.append("--legacy")
-        if getattr(args, "stop_time", None):
-            sub_argv.extend(["--stop-time", args.stop_time])
-        if getattr(args, "memo", False):
-            sub_argv.append("--memo")
-        if getattr(args, "no_memo", False):
-            sub_argv.append("--no-memo")
-        if getattr(args, "affected_since", None):
-            sub_argv.extend(["--affected-since", args.affected_since])
-        if getattr(args, "no_cache", False):
-            sub_argv.append("--no-cache")
-        for g in getattr(args, "generic", None) or []:
-            sub_argv.extend(["-g", g])
-        t0 = time.perf_counter()
-        proc = subprocess.run(sub_argv, cwd=str(start_cwd) if start_cwd else None, capture_output=True, text=True, check=False)
-        wall_ms = int((time.perf_counter() - t0) * 1000)
-        skipped = proc.stdout.strip().startswith("tbf: SKIP")
-        ok = proc.returncode == 0
-        summary_doc = None
-        if proc.stdout.strip().startswith("{"):
-            try:
-                summary_doc = json.loads(proc.stdout)
-            except ValueError:
-                summary_doc = None
-        return {
-            "tb": tb_name,
-            "verdict": "SKIP" if skipped else ("PASS" if ok else "FAIL"),
-            "rc": proc.returncode,
-            "wall_ms": wall_ms,
-            "summary": summary_doc,
-            "stderr": proc.stderr or "",
-        }
-
-    workers = min(jobs, len(benches))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        rows = list(pool.map(_run_bench, benches))
-    passed = sum(1 for r in rows if r["rc"] == 0)
-    failed = len(rows) - passed
-    status = "PASS" if failed == 0 else "FAIL"
-    payload = {
-        "pattern": pattern,
-        "sim": args.sim,
-        "status": status,
-        "passed": passed,
-        "failed": failed,
-        "total": len(rows),
-        "results": [{k: v for k, v in r.items() if k not in ("summary", "stderr")} for r in rows],
-    }
-    verbose = bool(getattr(args, "verbose", False))
-    if fmt == "json":
-        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
-    elif fmt == "card":
-        from .human_fmt import format_card, should_use_color
-
-        use_color = should_use_color()
-        for r in rows:
-            sdoc = r["summary"]
-            raw_log = ""
-            if isinstance(sdoc, dict):
-                clog = (sdoc.get("artifacts") or {}).get("compile_log")
-                if clog and Path(str(clog)).is_file():
-                    raw_log = Path(str(clog)).read_text(encoding="utf-8", errors="replace")
-            if verbose and raw_log:
-                sys.stdout.write(raw_log if raw_log.endswith("\n") else raw_log + "\n")
-            if sdoc is not None:
-                print(
-                    format_card(
-                        sdoc,
-                        raw_log=raw_log,
-                        tb=r["tb"],
-                        sim=args.sim,
-                        wall_ms=r["wall_ms"],
-                        color=use_color,
-                    )
-                )
-            else:
-                if verbose and r.get("stderr"):
-                    sys.stdout.write(r["stderr"])
-                print(f"{r['verdict']:<4}  {r['tb']}  ({args.sim}, {r['wall_ms']} ms)")
-        print(f"tbf: workspace {passed}/{len(rows)} {status} sim={args.sim}")
-    else:
-        for r in rows:
-            if fmt == "llm" and r["rc"] == 0:
-                continue
-            print(f"{r['verdict']:<4}  {r['tb']}  wall_ms={r['wall_ms']}")
-            if r["rc"] != 0 and isinstance(r["summary"], dict):
-                sdoc = r["summary"]
-                cd = sdoc.get("compile_diagnostics")
-                if verbose:
-                    clog = (sdoc.get("artifacts") or {}).get("compile_log")
-                    if clog and Path(str(clog)).is_file():
-                        txt = Path(str(clog)).read_text(encoding="utf-8", errors="replace")
-                        sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
-                if fmt == "llm":
-                    if isinstance(cd, dict) and cd.get("diagnostics"):
-                        from .commands.formatters import format_llm
-                        sys.stdout.write(format_llm(sdoc, r["tb"]))
-                    elif sdoc.get("error"):
-                        print(f"  error: {sdoc['error']}")
-                else:
-                    if isinstance(cd, dict) and cd.get("diagnostics"):
-                        from .human_fmt import format_compile_block
-                        for ln in format_compile_block(cd, color=False, max_errors=3):
-                            print(ln)
-                    elif sdoc.get("error"):
-                        print(f"  error: {sdoc['error']}")
-        print(f"tbf: workspace {passed}/{len(rows)} {status} sim={args.sim}")
-    return 0 if failed == 0 else 1
+    return run_workspace_discover(args)
 
 
 class _RepeatAction(argparse.Action):
@@ -2724,8 +2966,10 @@ def _run_repeat(
             handlers=getattr(args, "handlers", None),
             cache_root=None if getattr(args, "no_cache", False) else repo_root(),
             extra_libs=getattr(args, "_extra_libs", None),
+            extra_lib_dirs=getattr(args, "_extra_lib_dirs", None),
             legacy=bool(getattr(args, "_is_legacy", False)),
             stop_time=getattr(args, "_stop_time", None),
+            timeout_s=getattr(args, "_timeout_s", None),
         )
         if echo and rc == 2 and output:
             sys.stdout.write(output if output.endswith("\n") else output + "\n")
@@ -2914,10 +3158,13 @@ def _cmd_run_armed(args: argparse.Namespace) -> int:
         handlers=getattr(args, "handlers", None),
         cache_root=None if getattr(args, "no_cache", False) else repo_root(),
         extra_libs=getattr(args, "_extra_libs", None),
+        extra_lib_dirs=getattr(args, "_extra_lib_dirs", None),
         legacy=bool(getattr(args, "_is_legacy", False)),
         stop_time=getattr(args, "_stop_time", None),
+        timeout_s=getattr(args, "_timeout_s", None),
     )
     _export_pcapng(args, workdir)
+    cobertura_info = _export_cobertura_run(args, workdir)
     if echo and rc == 2:
         clog = workdir / "compile.log"
         if clog.is_file() and output.startswith("tbf elab cache failed"):
@@ -2932,22 +3179,67 @@ def _cmd_run_armed(args: argparse.Namespace) -> int:
         try:
             sim_log = workdir / "sim.log"
             sim_log.write_text(output or "", encoding="utf-8")
-            from .probe_bridge import run_probe_action
+            if args.sim == "forkline":
+                from .forkline_native import (
+                    run_forkline_why,
+                    why_payload_to_cone,
+                    why_payload_to_counterfactual,
+                )
 
-            run_probe_action(
-                tb=args.tb,
-                action="why",
-                workdir=workdir,
-                srcs=sources,
-                sim=args.sim,
-                log_file=sim_log,
-                fail_wave=wave_path_for(args.sim, workdir),
-                project_root=repo_root(),
-            )
+                why_res = run_forkline_why(
+                    args.tb,
+                    workdir / "triage_why",
+                    src=sources,
+                    extra_libs=getattr(args, "_extra_libs", None),
+                    stop=getattr(args, "_stop_time", None),
+                    generics=generics or None,
+                    accel=getattr(args, "accel", None) or "auto",
+                )
+                if isinstance(why_res.payload, dict):
+                    cone = why_payload_to_cone(why_res.payload)
+                    if cone is not None:
+                        (workdir / "tbf_cone.json").write_text(
+                            json.dumps(cone, indent=2) + "\n", encoding="utf-8"
+                        )
+                    summary_path = workdir / "tbf_summary.json"
+                    if summary_path.is_file():
+                        summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
+                    else:
+                        summary_data = {"schema_version": 2, "totals": None}
+                    if isinstance(summary_data, dict):
+                        summary_data["counterfactual"] = why_payload_to_counterfactual(why_res.payload)
+                        summary_path.parent.mkdir(parents=True, exist_ok=True)
+                        summary_path.write_text(
+                            json.dumps(summary_data, indent=2) + "\n", encoding="utf-8"
+                        )
+            else:
+                from .probe_bridge import run_probe_action
+
+                run_probe_action(
+                    tb=args.tb,
+                    action="why",
+                    workdir=workdir,
+                    srcs=sources,
+                    sim=args.sim,
+                    log_file=sim_log,
+                    fail_wave=wave_path_for(args.sim, workdir),
+                    project_root=repo_root(),
+                )
         except Exception as exc:  # noqa: BLE001
             print(f"tbf: triage skipped ({exc})", file=sys.stderr)
     error = _short_reason(rc, output) if summary_missing or rc == 2 else None
-    _publish(args, sim, workdir, wall_ms, cache_state, "FAIL" if failed else "PASS", error, output, sources=sources)
+    _publish(
+        args,
+        sim,
+        workdir,
+        wall_ms,
+        cache_state,
+        "FAIL" if failed else "PASS",
+        error,
+        output,
+        sources=sources,
+        cobertura_info=cobertura_info,
+    )
     _maybe_open_gui(args, workdir, args.sim)
     if failed:
         final = rc if rc != 0 else 1
@@ -3050,6 +3342,54 @@ def _add_formal_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="exit 1 when an assume implication is never enabled on the trace",
     )
+    parser.add_argument(
+        "--sim",
+        choices=("sby", "forkline"),
+        default=None,
+        help="formal backend (default: auto/sby for .sby, or forkline with --psl/--prove/--target/--top)",
+    )
+    parser.add_argument("--top", default=None, help="top RTL entity name (Forkline formal)")
+    parser.add_argument("--src", action="append", default=[], metavar="FILE", help="VHDL source (repeatable, Forkline formal)")
+    parser.add_argument("-g", dest="generic", action="append", default=[], metavar="NAME=VALUE", help="top-level generic (Forkline formal)")
+    parser.add_argument("--workdir", default=None, metavar="DIR", help="working directory")
+    parser.add_argument(
+        "--accel",
+        choices=("auto", "on", "off"),
+        default=None,
+        help="HAL body selection for Forkline staging",
+    )
+    parser.add_argument("--cycles", type=int, default=10, help="BMC unroll / max k-induction cycles (Forkline formal)")
+    parser.add_argument("--psl", action="store_true", help="check embedded -- psl assertions/covers (Forkline formal)")
+    parser.add_argument("--prove", action="store_true", help="unbounded k-induction proof (Forkline formal)")
+    parser.add_argument(
+        "--from-sim-cycles",
+        dest="from_sim_cycles",
+        type=int,
+        default=None,
+        help="simulate N cycles before freezing snapshot for formal (Forkline formal)",
+    )
+    parser.add_argument("--target", default=None, help="reachability target PATH=VAL (Forkline formal)")
+    parser.add_argument("--clock", default=None, help="primary clock signal name (Forkline formal)")
+    parser.add_argument(
+        "--solver",
+        choices=("auto", "z3", "bitwuzla", "cvc5"),
+        default="auto",
+        help="SMT solver for Forkline formal (default: auto)",
+    )
+    parser.add_argument("--no-solve", dest="no_solve", action="store_true", help="emit SMT-LIB2 without invoking solver")
+    parser.add_argument(
+        "--verify-witness",
+        dest="verify_witness",
+        action="store_true",
+        help="replay formal SAT counterexample/witness in 9-state Forkline simulator",
+    )
+    parser.add_argument(
+        "--allow-partial",
+        dest="allow_partial",
+        action="store_true",
+        help="warn rather than fail on unmodeled constructs (Forkline formal)",
+    )
+    parser.add_argument("--btor2", default=None, metavar="PATH", help="write word-level BTOR2 model (Forkline formal)")
     add_out_args(parser, help="directory for cex.script and the replay bench (default cex-out)")
     _add_format(parser)
 
@@ -3102,6 +3442,9 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--seed-generic", default="g_SEED", help="generic set to each seed (default g_SEED)")
     run.add_argument("--fault-check", action="append", default=[], help="GEN=VAL that must fail after a passing run")
     run.add_argument("--cover", action="store_true", help="NVC/fork statement,branch,toggle coverage (relative <top>.ncdb)")
+    run.add_argument("--cover-spec", dest="cover_spec", default=None, metavar="PATH", help="NVC/fork --cover-spec file (implies --cover)")
+    run.add_argument("--cobertura", default=None, metavar="PATH", help="export Cobertura XML from <top>.ncdb after run (implies --cover)")
+    run.add_argument("--timeout", type=float, default=None, metavar="SEC", help="wall-clock timeout per simulator step in seconds")
     run.add_argument(
         "--rewind",
         action="store_true",
@@ -3192,6 +3535,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--discover",
         action="store_true",
         help="discover and run (or --list) workspace testbenches matching <tb> or *",
+    )
+    run.add_argument(
+        "--tag",
+        action="append",
+        default=[],
+        metavar="TAG",
+        help="workspace runs: only run benches matching TAG in .tbf.yaml (repeatable)",
+    )
+    run.add_argument(
+        "--include-skipped",
+        dest="include_skipped",
+        action="store_true",
+        help="workspace runs: also run benches marked skip: true in .tbf.yaml",
     )
     run.add_argument(
         "-v",
@@ -3373,21 +3729,31 @@ def build_parser() -> argparse.ArgumentParser:
     verify = sub.add_parser("verify", help="search, shrink, inject faults, or run formal checks")
     vsub = verify.add_subparsers(dest="verify_cmd", required=True)
 
-    v_fuzz = vsub.add_parser("fuzz", help="coverage-guided mutation of a rig script")
-    add_run_args(v_fuzz)
+    v_fuzz = vsub.add_parser("fuzz", help="coverage-guided mutation of a rig script, or native Forkline RTL fuzzing")
+    add_run_args(v_fuzz, candidates=True)
     v_fuzz.add_argument("--script", default=None, help="seed rig script")
     add_out_args(v_fuzz, help="summary and kept scripts (default: <workdir>/fuzz)")
-    v_fuzz.add_argument("--iterations", type=int, default=12)
+    v_fuzz.add_argument("--iterations", type=int, default=None, help="mutation/fuzz iterations (non-Forkline default: 12)")
     v_fuzz.add_argument("--seed", type=int, default=1)
     v_fuzz.add_argument("--unit", default="can_ctrl", help="substring used to filter coverage bins")
+    v_fuzz.add_argument("--budget", default="5s", help="Forkline fuzz time budget (default: 5s)")
+    v_fuzz.add_argument("-j", "--jobs", dest="jobs", type=int, default=None, help="worker threads (Forkline)")
+    v_fuzz.add_argument("--clock", default=None, help="clock port name (Forkline fuzz)")
+    v_fuzz.add_argument("--reset", default=None, help="reset port name (Forkline fuzz)")
+    v_fuzz.add_argument("--xguard", action="store_true", help="enable X-propagation guard (Forkline fuzz)")
+    v_fuzz.add_argument("--target", default=None, help="target signal or coverpoint (Forkline fuzz)")
+    v_fuzz.add_argument("--emit-tb", dest="emit_tb", default=None, metavar="PATH", help="emit VHDL reproducer testbench (Forkline fuzz)")
+    v_fuzz.add_argument("--emit-wave", dest="emit_wave", default=None, metavar="PATH", help="emit counterexample waveform (Forkline fuzz)")
+    v_fuzz.add_argument("--cov", default=None, metavar="PATH", help="write .fcov.json coverage report (Forkline fuzz)")
+    v_fuzz.add_argument("--oracle", choices=("nvc", "ghdl"), default=None, help="replay Forkline reproducer TB on an oracle simulator")
     v_fuzz.set_defaults(func=_need_tb(cmd_fuzz))
 
     v_cover = vsub.add_parser(
         "cover",
-        help="run seeds until coverage v2 goals are met",
-        description="run seeds until coverage v2 goals are met",
+        help="run seeds until coverage v2 goals are met, or merge/export code coverage (.ncdb/.fcov.json)",
+        description="run seeds until coverage v2 goals are met, or merge/export code coverage (.ncdb/.fcov.json)",
     )
-    add_run_args(v_cover)
+    add_run_args(v_cover, candidates=True)
     v_cover.add_argument(
         "--max-seeds",
         dest="max_seeds",
@@ -3401,7 +3767,74 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="A..B, comma list, or mix (1..10,42); default 1..max-seeds",
     )
-    v_cover.set_defaults(func=_need_tb(cmd_cover))
+    v_cover.add_argument(
+        "--merge",
+        nargs="+",
+        default=None,
+        metavar="PATH",
+        help="merge .ncdb files or directories into --out (requires nvc or fork)",
+    )
+    v_cover.add_argument(
+        "--ncdb",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="input .ncdb file or directory (repeatable)",
+    )
+    v_cover.add_argument(
+        "-o",
+        "--out",
+        default=None,
+        metavar="PATH",
+        help="output merged .ncdb path (default: build/tbf-cover/<sim>/merged.ncdb)",
+    )
+    v_cover.add_argument(
+        "--merge-mode",
+        dest="merge_mode",
+        choices=("union", "intersect"),
+        default="union",
+        help="NVC coverage merge mode (default: union)",
+    )
+    v_cover.add_argument(
+        "--cobertura",
+        default=None,
+        metavar="PATH",
+        help="export Cobertura XML report to PATH",
+    )
+    v_cover.add_argument(
+        "--html",
+        default=None,
+        metavar="DIR",
+        help="generate NVC HTML coverage report directory at DIR",
+    )
+    v_cover.add_argument(
+        "--exclude-file",
+        dest="exclude_file",
+        default=None,
+        metavar="PATH",
+        help="coverage waivers / exclude file for --html",
+    )
+    v_cover.add_argument(
+        "--per-file",
+        dest="per_file",
+        action="store_true",
+        help="include per-file HTML coverage pages",
+    )
+    v_cover.add_argument(
+        "--relative",
+        default=None,
+        metavar="DIR",
+        help="base directory for relative filenames in --cobertura",
+    )
+
+    def _cmd_verify_cover(args: argparse.Namespace) -> int:
+        if any(getattr(args, k, None) for k in ("merge", "ncdb", "cobertura", "html")):
+            from .cover_code import cmd_cover_code
+
+            return cmd_cover_code(args)
+        return _need_tb(cmd_cover)(args)
+
+    v_cover.set_defaults(func=_cmd_verify_cover)
 
     v_shrink = vsub.add_parser("shrink", help="delta-debug a failing rig script to a 1-minimal op list")
     add_run_args(v_shrink)
@@ -3409,13 +3842,19 @@ def build_parser() -> argparse.ArgumentParser:
     add_out_args(v_shrink, help="directory for shrunk.script (default: <workdir>/shrunk)")
     v_shrink.set_defaults(func=_need_tb(cmd_shrink))
 
-    v_fault = vsub.add_parser("fault", help="stuck-at via TBF_CAP_FAULT, or a source-mutation fallback")
-    add_run_args(v_fault)
+    v_fault = vsub.add_parser("fault", help="stuck-at via TBF_CAP_FAULT, Forkline native fault/mutate, or source-mutation fallback")
+    add_run_args(v_fault, candidates=True)
     v_fault.add_argument("--spec", default=None, help="JSON fault spec (default: sa0/sa1 on --signal)")
-    v_fault.add_argument("--signal", default="q")
+    v_fault.add_argument("--signal", default=None, help="signal to stick or include (non-Forkline default: q)")
     v_fault.add_argument("--value", default="0", help="0 is stuck-at-0; 1 is stuck-at-1")
     v_fault.add_argument("--mutate", action="store_true", help="force the source-mutation fallback")
     v_fault.add_argument("--dut", default=None, help="VHDL file to mutate (default: examples/dut/fault_toy.vhd)")
+    v_fault.add_argument("--model", choices=("seu", "sa0", "sa1", "set"), default=None, help="Forkline fault model")
+    v_fault.add_argument("--scope", default=None, help="hierarchy scope filter (Forkline)")
+    v_fault.add_argument("--include", default=None, help="signal include pattern (Forkline)")
+    v_fault.add_argument("--at", default=None, help="fault injection timestamp, e.g. 50ns (Forkline)")
+    v_fault.add_argument("--detect", default=None, help="detection signal or assertion expression (Forkline)")
+    v_fault.add_argument("--coi-prune", dest="coi_prune", action=argparse.BooleanOptionalAction, default=True, help="enable/disable Cone-of-Influence fault site pruning (Forkline, default on)")
     camp = v_fault.add_argument_group("adequacy campaign (--campaign)")
     camp.add_argument("--campaign", action="store_true", help="many source mutants plus fork signal faults; mutation score per bench")
     camp.add_argument("--ops", default=None, help="comma-separated operators: rel,inv,rst,andor,const,case,stuck (default all)")
@@ -3428,6 +3867,9 @@ def build_parser() -> argparse.ArgumentParser:
     camp.add_argument("-j", dest="jobs", type=int, default=1, help="parallel runs (default 1)")
     camp.add_argument("--timeout", type=float, default=120.0, help="seconds per run; longer is TIMEOUT, counted as killed")
     camp.add_argument("--min-score", dest="min_score", type=float, default=None, help="exit 1 when any bench/sim score is below this percent")
+    camp.add_argument("--elim-equiv", dest="elim_equiv", nargs="?", const="auto", default=None, help="eliminate equivalent mutants via SMT solver on Forkline (auto|z3|bitwuzla|cvc5)")
+    camp.add_argument("--eq-cycles", dest="eq_cycles", type=int, default=None, help="equivalence k-induction depth for --elim-equiv (Forkline)")
+    camp.add_argument("--eq-bounded", dest="eq_bounded", action="store_true", help="use bounded BMC for --elim-equiv (Forkline)")
     v_fault.set_defaults(func=_need_tb(cmd_fault))
 
     v_meta = vsub.add_parser(
@@ -3471,9 +3913,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     v_whatif = vsub.add_parser(
         "whatif",
-        help="counterfactual single-signal forcing from causal_cone",
+        help="counterfactual single-signal forcing from causal_cone (or Forkline CoW `why`)",
     )
-    add_run_args(v_whatif, require_sim=True)
+    add_run_args(v_whatif, require_sim=True, candidates=True)
     v_whatif.add_argument("--summary", default=None, help="tbf_summary.json with causal_cone (default: <workdir>/tbf_summary.json)")
     v_whatif.add_argument("--signal", action="append", default=None, help="extra suspect signal (repeatable)")
     v_whatif.add_argument("--kinds", default=None, help="comma-separated kinds (default sa0,sa1; hold maps to sa0/sa1)")
@@ -3484,9 +3926,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     v_rewind = vsub.add_parser(
         "rewind",
-        help="soak with no waves; on failure replay with fail.fst and a cone",
+        help="soak with no waves; on failure replay with fail.fst and a cone (single-pass flight recorder on forkline)",
     )
-    add_run_args(v_rewind, require_sim=True)
+    add_run_args(v_rewind, require_sim=True, candidates=True)
     v_rewind.set_defaults(func=_need_tb(cmd_rewind))
 
     v_formal = vsub.add_parser(
@@ -3552,9 +3994,48 @@ def build_parser() -> argparse.ArgumentParser:
     _add_format(v_gate)
     v_gate.set_defaults(func=cmd_gate)
 
+    v_signoff = vsub.add_parser(
+        "signoff",
+        help="composite sequential sign-off: run (+triage) -> xsim -> cdc -> chaos -> adequacy -> formal -> [fuzz]",
+    )
+    v_signoff.add_argument("tb", nargs="?", default=None, help="testbench entity name or path")
+    v_signoff.add_argument("--tb", dest="tb_flag", default=None, help=argparse.SUPPRESS)
+    v_signoff.add_argument("--dut", default=None, help="DUT VHDL source for adequacy/formal stages")
+    v_signoff.add_argument("--dut-top", dest="dut_top", default=None, help="DUT entity name (default: inferred from --dut or tb)")
+    v_signoff.add_argument("--src", action="append", default=[], help="VHDL source file (repeatable)")
+    v_signoff.add_argument("-g", "--generic", action="append", default=[], help="generic override NAME=VALUE (repeatable)")
+    v_signoff.add_argument("--sims", default="auto", help="comma-separated simulators for run/xsim, or 'auto' (default)")
+    v_signoff.add_argument("--stages", default=None, help="comma-separated stages, 'default', or 'all'")
+    v_signoff.add_argument("--repeat", type=int, default=1, help="repeat count per sim for flake check (default: 1)")
+    v_signoff.add_argument("--min-score", dest="min_score", type=float, default=None, help="minimum mutation score %% for adequacy")
+    v_signoff.add_argument("--budget", type=int, default=20, help="max mutants for adequacy campaign (default: 20, 0 = all)")
+    v_signoff.add_argument("--chaos-seeds", dest="chaos_seeds", type=int, default=4, help="chaos seed count (default: 4)")
+    v_signoff.add_argument("--rdw", action="store_true", help="enable BRAM read-during-write collision check in chaos")
+    v_signoff.add_argument("--formal-cycles", dest="formal_cycles", type=int, default=15, help="BMC/k-induction depth for PSL formal (default: 15)")
+    v_signoff.add_argument("--prove", action="store_true", help="use unbounded k-induction in formal stage")
+    v_signoff.add_argument("--solver", choices=("auto", "z3", "bitwuzla", "cvc5"), default="auto", help="SMT solver for formal/adequacy")
+    v_signoff.add_argument("--related-clocks", dest="related_clocks", action="append", default=[], help="comma-separated related clock group for CDC")
+    v_signoff.add_argument("--sdc", default=None, help="SDC constraints file for CDC stage")
+    v_signoff.add_argument("--waive", action="append", default=[], help="CDC waiver rule (repeatable)")
+    v_signoff.add_argument("--fuzz-budget", dest="fuzz_budget", default="3s", help="fuzz duration budget when fuzz stage is included")
+    v_signoff.add_argument("--fuzz-iters", dest="fuzz_iters", type=int, default=None, help="max fuzz iterations")
+    v_signoff.add_argument("--oracle", choices=("nvc", "ghdl"), default=None, help="oracle simulator for fuzz counterexamples")
+    v_signoff.add_argument("--clock", default=None, help="primary clock port for formal/fuzz")
+    v_signoff.add_argument("--reset", default=None, help="primary reset port for fuzz")
+    v_signoff.add_argument("--stop-time", dest="stop_time", default=None, help="simulation stop-time ceiling (e.g. 10us)")
+    v_signoff.add_argument("--timeout", dest="timeout_s", type=float, default=None, help="wall-clock timeout per stage in seconds")
+    v_signoff.add_argument("--legacy", action="store_true", help="force legacy Tier-0 mode for run stage")
+    v_signoff.add_argument("--fail-fast", dest="fail_fast", action="store_true", help="skip downstream stages if run fails")
+    v_signoff.add_argument("--require-multi-sim", dest="require_multi_sim", action="store_true", help="error if fewer than 2 sims available")
+    v_signoff.add_argument("--strict-stages", dest="strict_stages", action="store_true", help="error if any selected stage is skipped for missing tools")
+    v_signoff.add_argument("--workdir", default=None, help="signoff report directory")
+    add_out_args(v_signoff, help="signoff report directory (alias for --workdir)")
+    _add_format(v_signoff)
+    v_signoff.set_defaults(func=_need_tb(cmd_signoff))
+
     v_probe = vsub.add_parser(
         "probe",
-        help="zero-touch full-design logging/triage via an optional probe tool (portable fallback when absent)",
+        help="zero-touch full-design logging/triage via an optional probe tool or Forkline (portable fallback when absent)",
     )
     v_probe.add_argument("tb", help="testbench entity name")
     v_probe.add_argument(
@@ -3563,13 +4044,163 @@ def build_parser() -> argparse.ArgumentParser:
         default="triage",
         help="probe action (default: triage)",
     )
-    v_probe.add_argument("--sim", default="nvc", help="simulator backend (default: nvc)")
+    v_probe.add_argument("--sim", default="nvc", help="simulator backend (default: nvc; supports forkline)")
     v_probe.add_argument("--src", action="append", default=[], help="VHDL source")
     v_probe.add_argument("--workdir", default=None, help="working directory")
     v_probe.add_argument("--sig", default=None, help="signal path for --action why")
     v_probe.add_argument("--time", default=None, help="timestamp for --action why (e.g. 1305ns)")
     _add_format(v_probe)
     v_probe.set_defaults(func=cmd_probe)
+
+    v_cdc = vsub.add_parser(
+        "cdc",
+        help="static Clock-Domain-Crossing & async-reset analysis via Forkline",
+    )
+    add_run_args(v_cdc, require_sim=False, candidates=True)
+    v_cdc.add_argument(
+        "--related-clocks",
+        dest="related_clocks",
+        action="append",
+        default=[],
+        help="synchronous clock pair A:B (repeatable)",
+    )
+    v_cdc.add_argument("--sdc", default=None, metavar="PATH", help="SDC constraints file")
+    v_cdc.add_argument("--waive", action="append", default=[], help="CDC waiver rule (repeatable)")
+    v_cdc.add_argument(
+        "--async-inputs",
+        dest="async_inputs",
+        action="store_true",
+        help="treat primary inputs as asynchronous",
+    )
+    add_out_args(v_cdc, help="report directory (default: build/tbf-cdc/<top>)")
+    v_cdc.set_defaults(func=_need_tb(cmd_cdc))
+
+    v_chaos = vsub.add_parser(
+        "chaos",
+        help="CoW power-up randomization, X-prop, and BRAM RDW verification via Forkline",
+    )
+    add_run_args(v_chaos, require_sim=False, candidates=True)
+    v_chaos.add_argument("--scope", default=None, help="hierarchy scope filter")
+    v_chaos.add_argument("--at", default=None, help="perturbation timestamp (e.g. 20ns)")
+    v_chaos.add_argument(
+        "--xprop",
+        dest="xprop",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="enable/disable X-propagation chaos pairs (default on)",
+    )
+    v_chaos.add_argument("--rdw", action="store_true", help="check BRAM read-during-write collisions")
+    v_chaos.add_argument("--seeds", type=int, default=None, help="number of chaos seeds")
+    v_chaos.add_argument("--qual", action="append", default=[], help="qualified reset/enable expression (repeatable)")
+    v_chaos.add_argument("--observe", default=None, help="observation signal filter")
+    add_out_args(v_chaos, help="report directory (default: build/tbf-chaos/<tb>)")
+    v_chaos.set_defaults(func=_need_tb(cmd_chaos))
+
+    v_slice = vsub.add_parser(
+        "slice",
+        help="dynamic backward causal slice explaining a signal value via Forkline",
+    )
+    add_run_args(v_slice, require_sim=False, candidates=True)
+    v_slice.add_argument("--sig", required=True, help="target signal hierarchical path")
+    v_slice.add_argument("--at", default=None, help="query timestamp (default: end of run)")
+    v_slice.add_argument("--depth", type=int, default=None, help="maximum causal hop depth")
+    v_slice.add_argument("--inject", default=None, help="optional fault-injection signal path")
+    v_slice.add_argument("--bit", type=int, default=None, help="bit index for --inject")
+    v_slice.add_argument("--at-inject", dest="at_inject", default=None, help="fault-injection timestamp")
+    add_out_args(v_slice, help="report directory (default: build/tbf-slice/<tb>)")
+    v_slice.set_defaults(func=_need_tb(cmd_slice))
+
+    v_diff = vsub.add_parser(
+        "diff",
+        help="lockstep CoW golden-vs-faulty timeline divergence analysis via Forkline",
+    )
+    add_run_args(v_diff, require_sim=False, candidates=True)
+    v_diff.add_argument("--inject", required=True, help="signal path to flip in faulty timeline")
+    v_diff.add_argument("--bit", type=int, default=None, help="bit index to flip")
+    v_diff.add_argument("--at", required=True, help="fault-injection timestamp")
+    v_diff.add_argument("--sig", default=None, help="observation signal filter")
+    add_out_args(v_diff, help="report directory (default: build/tbf-diff/<tb>)")
+    v_diff.set_defaults(func=_need_tb(cmd_diff))
+
+    v_fix = vsub.add_parser(
+        "fix",
+        help="CEGAR automated single-line VHDL repair synthesis via Forkline",
+    )
+    add_run_args(v_fix, require_sim=False, candidates=True)
+    v_fix.add_argument("--scope", default=None, help="restrict localization to DUT scope")
+    v_fix.add_argument("--file", dest="file_filter", default=None, help="restrict edits to files matching substring")
+    v_fix.add_argument("--psl", action="store_true", help="verify repairs against -- psl assertions")
+    v_fix.add_argument("--prove", action="store_true", help="verify repairs with unbounded k-induction")
+    v_fix.add_argument("--solver", choices=("auto", "z3", "bitwuzla", "cvc5"), default="auto", help="SMT solver")
+    v_fix.add_argument("--cycles", type=int, default=None, help="max k-induction cycles in --psl mode")
+    v_fix.add_argument("--max-candidates", dest="max_candidates", type=int, default=None, help="max patches to test")
+    v_fix.add_argument("--all", dest="find_all", action="store_true", help="return up to 5 verified patches")
+    v_fix.add_argument("--apply", action="store_true", help="write first verified patch directly to disk")
+    add_out_args(v_fix, help="report directory (default: build/tbf-fix/<top>)")
+    v_fix.set_defaults(func=_need_tb(cmd_fix))
+
+    v_mine = vsub.add_parser(
+        "mine",
+        help="mine dynamic RTL invariants & emit synthesizable hardware monitors via Forkline",
+    )
+    add_run_args(v_mine, require_sim=False, candidates=True)
+    v_mine.add_argument("--scope", default=None, help="target DUT scope")
+    v_mine.add_argument("--clock", default=None, help="clock signal name")
+    v_mine.add_argument("--reset", default=None, help="reset signal name")
+    v_mine.add_argument("--start", default=None, help="observation start time")
+    v_mine.add_argument("--rank-mutants", dest="rank_mutants", action="store_true", help="rank mined invariants against mutants")
+    v_mine.add_argument("--max-mutants", dest="max_mutants", type=int, default=None, help="max mutants for ranking")
+    v_mine.add_argument("--emit-hw-monitor", dest="emit_hw_monitor", default=None, metavar="PATH", help="emit VHDL-2008 monitor file")
+    v_mine.add_argument("--monitor-entity", dest="monitor_entity", default=None, help="entity name for emitted monitor")
+    v_mine.add_argument("--top-n", dest="top_n", type=int, default=None, help="top N invariants in monitor")
+    add_out_args(v_mine, help="report directory (default: build/tbf-mine/<tb>)")
+    v_mine.set_defaults(func=_need_tb(cmd_mine))
+
+    v_hw_replay = vsub.add_parser(
+        "hw-replay",
+        help="replay VCD/CSV/JSON silicon captures against RTL or emit VHDL replay bench via Forkline",
+    )
+    add_run_args(v_hw_replay, require_sim=False, candidates=True)
+    v_hw_replay.add_argument("--capture", required=True, metavar="PATH", help="input VCD, CSV, or JSON capture file")
+    v_hw_replay.add_argument("--scope", default=None, help="capture signal scope prefix")
+    v_hw_replay.add_argument("--tick-ns", dest="tick_ns", type=int, default=None, help="sample period in ns for CSV")
+    v_hw_replay.add_argument("--start", default=None, help="capture start time")
+    v_hw_replay.add_argument("--skip", type=int, default=None, help="initial samples to skip")
+    v_hw_replay.add_argument("--map", dest="maps", action="append", default=[], metavar="CAP=PORT", help="capture-to-port mapping (repeatable)")
+    v_hw_replay.add_argument("--emit-tb", dest="emit_tb", default=None, metavar="PATH", help="write standalone VHDL replay TB")
+    add_out_args(v_hw_replay, help="report directory (default: build/tbf-hw-replay/<top>)")
+    v_hw_replay.set_defaults(func=cmd_hw_replay)
+
+    v_eq = vsub.add_parser(
+        "eq",
+        help="formal combinational & sequential RTL equivalence checking via Forkline",
+    )
+    add_run_args(v_eq, positional_tb=False, require_sim=False, candidates=True)
+    v_eq.add_argument("--ref", required=True, help="reference RTL entity name")
+    v_eq.add_argument("--impl", required=True, help="implementation RTL entity name")
+    v_eq.add_argument("--ref-arch", dest="ref_arch", default=None, help="reference architecture name")
+    v_eq.add_argument("--impl-arch", dest="impl_arch", default=None, help="implementation architecture name")
+    v_eq.add_argument("--cycles", type=int, default=10, help="bounded/k-induction depth (default: 10)")
+    v_eq.add_argument("--prove", action="store_true", help="unbounded k-induction equivalence proof")
+    v_eq.add_argument("--output", action="append", default=[], help="restrict comparison to output port (repeatable)")
+    v_eq.add_argument("--clock", default=None, help="primary clock port name")
+    v_eq.add_argument("--solver", choices=("auto", "z3", "bitwuzla", "cvc5"), default="auto", help="SMT solver")
+    v_eq.add_argument("--no-solve", dest="no_solve", action="store_true", help="emit SMT-LIB2 miter only")
+    add_out_args(v_eq, help="report directory (default: build/tbf-eq/<ref>_vs_<impl>)")
+    v_eq.set_defaults(func=cmd_eq)
+
+    v_close = vsub.add_parser(
+        "close",
+        help="SMT-guided coverage hole closure & stimulus generation via Forkline",
+    )
+    add_run_args(v_close, require_sim=False, candidates=True)
+    v_close.add_argument("--cov", required=True, metavar="PATH", help="input .fcov.json coverage report")
+    v_close.add_argument("--cycles", type=int, default=10, help="bounded reachability depth (default: 10)")
+    v_close.add_argument("--solver", choices=("auto", "z3", "bitwuzla", "cvc5"), default="auto", help="SMT solver")
+    v_close.add_argument("--no-solve", dest="no_solve", action="store_true", help="emit SMT-LIB2 queries without solving")
+    v_close.add_argument("--out-dir", dest="out_dir", default=None, metavar="DIR", help="output directory for witnesses")
+    add_out_args(v_close, help="witness output directory")
+    v_close.set_defaults(func=_need_tb(cmd_close))
 
     configs = sub.add_parser("configs", help="generic profiles, sweeps, and grouped runs")
     configs_sub = configs.add_subparsers(dest="configs_cmd", required=True)
@@ -3688,7 +4319,7 @@ def build_parser() -> argparse.ArgumentParser:
     fault.set_defaults(func=_alias(_need_tb(cmd_fault), "tbf fault", "tbf verify fault"))
 
     whatif = sub.add_parser("whatif", help="alias of `tbf verify whatif`")
-    add_run_args(whatif, require_sim=True)
+    add_run_args(whatif, require_sim=True, candidates=True)
     whatif.add_argument("--summary", default=None, help="tbf_summary.json with causal_cone (default: <workdir>/tbf_summary.json)")
     whatif.add_argument("--signal", action="append", default=None, help="extra suspect signal (repeatable)")
     whatif.add_argument("--kinds", default=None, help="comma-separated kinds (default sa0,sa1; hold maps to sa0/sa1)")
@@ -3698,7 +4329,7 @@ def build_parser() -> argparse.ArgumentParser:
     whatif.set_defaults(func=_need_tb(cmd_whatif))
 
     rewind = sub.add_parser("rewind", help="alias of `tbf verify rewind`")
-    add_run_args(rewind, require_sim=True)
+    add_run_args(rewind, require_sim=True, candidates=True)
     rewind.set_defaults(func=_need_tb(cmd_rewind))
 
     formal = sub.add_parser("formal", help="alias of `tbf verify formal`")
@@ -3731,7 +4362,7 @@ def main(argv: list[str] | None = None) -> int:
             from .commands import run_watch_loop
 
             fwd = [a for a in raw if a not in ("--watch", "--watch-once")]
-            if "--format" not in fwd:
+            if not any(a == "--format" or a.startswith("--format=") for a in fwd):
                 fwd.extend(["--format", "card"])
             if "--memo" not in fwd and "--no-memo" not in fwd:
                 fwd.append("--memo")
@@ -3745,7 +4376,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         if (
             getattr(args, "cmd", None) == "run"
-            and "--format" not in raw
+            and not any(a == "--format" or a.startswith("--format=") for a in raw)
             and sys.stdout.isatty()
             and not os.environ.get("TBF_NO_CARD")
             and not getattr(args, "list_tests", False)
@@ -3754,7 +4385,22 @@ def main(argv: list[str] | None = None) -> int:
             args.format = "card"
         if hasattr(args, "sim"):
             args._sim_explicit = args.sim
-        apply_default_sim(args)
+        if getattr(args, "verify_cmd", None) in ("formal", "signoff") or getattr(args, "cmd", None) == "formal":
+            pass
+        elif getattr(args, "verify_cmd", None) in (
+            "cdc",
+            "chaos",
+            "slice",
+            "diff",
+            "fix",
+            "mine",
+            "hw-replay",
+            "eq",
+            "close",
+        ):
+            args.sim = getattr(args, "_sim_explicit", None) or "forkline"
+        else:
+            apply_default_sim(args)
         resolve_tb(args)
         resolve_out(args)
         _resolve_run_paths(args, start_cwd)

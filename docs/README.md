@@ -29,3 +29,4 @@ A **bench** is one VHDL testbench entity (`tb_*`), a **test** is one named case 
 - [simulators/QUESTA.md](simulators/QUESTA.md) — for someone running on Questa Starter on Windows.
 - [design/SPEC.md](design/SPEC.md) — for someone who wants the design rationale and the normative behaviour.
 - [design/HAL.md](design/HAL.md) — for someone working on the HAL seam or the L2, L3, and L4 layers.
+- [CHANGELOG.md](../CHANGELOG.md) — release history.

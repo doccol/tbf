@@ -1728,7 +1728,7 @@ def _read_logs(dirs: list[Path]) -> str:
 def _default_sby_runner(cmd: list[str], cwd: Path, timeout_s: int) -> tuple[int, str]:
     # Do not prepend oss-cad-suite onto this process's PATH. The sby wrapper
     # puts its own bindir first for the solver only. `tbf run --sim ghdl`
-    # must keep resolving the user's ~/.local/bin/ghdl (GHDL 5). The suite GHDL
+    # must keep resolving ~/.local/bin/ghdl (GHDL 5). The suite GHDL
     # is GHDL 7 and breaks those sims. yosys -m ghdl still sees the matching
     # plugin because the wrapper exports PATH for its children.
     try:
@@ -1852,7 +1852,39 @@ def _export_loaded(args, cex: Counterexample, source: str) -> ExportResult:
 
 
 def cmd_formal(args) -> int:
-    """``tbf verify formal`` / ``tbf formal``: run sby, export a trace, or check assumes."""
+    """``tbf verify formal`` / ``tbf formal``: run sby, Forkline formal, export a trace, or check assumes."""
+    forkline_only_names = [
+        name
+        for name in ("psl", "prove", "target", "from_sim_cycles", "top")
+        if (getattr(args, name, None) is not None if name == "from_sim_cycles" else bool(getattr(args, name, False)))
+    ]
+    explicit_sim = getattr(args, "_sim_explicit", None)
+    if explicit_sim == "sby":
+        if forkline_only_names:
+            flags_str = ", ".join(f"--{n.replace('_', '-')}" for n in forkline_only_names)
+            print(
+                f"tbf: verify formal: {flags_str} cannot be combined with --sim sby (requires --sim forkline)",
+                file=sys.stderr,
+            )
+            return 2
+        want_forkline = False
+    else:
+        want_forkline = (
+            explicit_sim == "forkline"
+            or bool(forkline_only_names)
+            or (
+                getattr(args, "sim", None) == "forkline"
+                and not getattr(args, "export_sim", None)
+                and not getattr(args, "check_assumes", None)
+                and not getattr(args, "run_sby", False)
+                and not str(getattr(args, "path", "") or "").lower().endswith(".sby")
+            )
+        )
+    if want_forkline:
+        from .commands.forkline_verify_cmds import cmd_forkline_formal
+
+        return cmd_forkline_formal(args)
+
     if getattr(args, "check_assumes", None):
         return _cmd_check_assumes(args)
     path = getattr(args, "export_sim", None) or getattr(args, "path", None)

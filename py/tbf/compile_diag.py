@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import difflib
 import functools
+import json
 from pathlib import Path
 import re
 from typing import Any
@@ -21,6 +22,7 @@ class CompileDiag:
     stage: str = "analyze"
     severity: str = "error"
     message: str = ""
+    code: str | None = None
     file: str | None = None
     line: int | None = None
     col: int | None = None
@@ -28,12 +30,14 @@ class CompileDiag:
     notes: list[str] = field(default_factory=list)
     hints: list[str] = field(default_factory=list)
     related_decl: list[str] = field(default_factory=list)
+    snippet: list[str] = field(default_factory=list)
     is_cascade: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "stage": self.stage,
             "severity": self.severity,
+            "code": self.code,
             "message": self.message,
             "file": self.file,
             "line": self.line,
@@ -42,6 +46,7 @@ class CompileDiag:
             "notes": list(self.notes),
             "hints": list(self.hints),
             "related_decl": list(self.related_decl),
+            "snippet": list(self.snippet),
             "is_cascade": self.is_cascade,
         }
 
@@ -50,6 +55,7 @@ class CompileDiag:
         return cls(
             stage=str(data.get("stage") or "analyze"),
             severity=str(data.get("severity") or "error"),
+            code=str(data["code"]) if data.get("code") is not None else None,
             message=str(data.get("message") or ""),
             file=data.get("file"),
             line=int(data["line"]) if data.get("line") is not None else None,
@@ -58,6 +64,7 @@ class CompileDiag:
             notes=[str(x) for x in (data.get("notes") or [])],
             hints=[str(x) for x in (data.get("hints") or [])],
             related_decl=[str(x) for x in (data.get("related_decl") or [])],
+            snippet=[str(x) for x in (data.get("snippet") or [])],
             is_cascade=bool(data.get("is_cascade", False)),
         )
 
@@ -65,6 +72,7 @@ class CompileDiag:
 @dataclass
 class CompileReport:
     stage: str = "analyze"
+    sim: str = ""
     command: str = ""
     diagnostics: list[CompileDiag] = field(default_factory=list)
     total_errors: int = 0
@@ -84,7 +92,10 @@ class CompileReport:
         d = chosen[0]
         if d.file and d.line:
             loc = f"{d.file}:{d.line}:{d.col}" if d.col else f"{d.file}:{d.line}"
-            base = f"{loc}:error: {d.message}"
+            kind = "sim_crash" if d.stage == "sim_crash" else "error"
+            base = f"{loc}:{kind}: {d.message}"
+        elif d.stage == "sim_crash":
+            base = f"sim_crash: {d.message}"
         else:
             base = f"{d.stage or self.stage}:error: {d.message}"
         if d.hints:
@@ -96,6 +107,7 @@ class CompileReport:
     def to_dict(self) -> dict[str, Any]:
         return {
             "stage": self.stage,
+            "sim": self.sim,
             "command": self.command,
             "total_errors": self.total_errors,
             "cascade_count": self.cascade_count,
@@ -118,6 +130,7 @@ class CompileReport:
         )
         return cls(
             stage=str(data.get("stage") or "analyze"),
+            sim=str(data.get("sim") or ""),
             command=str(data.get("command") or ""),
             diagnostics=diags,
             total_errors=total,
@@ -155,8 +168,39 @@ _GHDL_NOTE_RE = re.compile(
 )
 _GHDL_TOOL_RE = re.compile(r"^(ghdl|nvc):\s*(error|fatal)\s*:\s*(.+)$", re.IGNORECASE)
 
+_FORKLINE_INLINE_RE = re.compile(
+    r"^((?:[A-Za-z]:[\\/])?[^\n:]+?\.(?:vhdl?|vhd)):(\d+):(?:(\d+):)?\s*(error|fatal)\[([^\]]+)\]\s*:\s*(.+)$",
+    re.IGNORECASE,
+)
 _FORKLINE_ERR_RE = re.compile(r"^error(?:\[([^\]]+)\])?:\s*(.+)$", re.IGNORECASE)
 _FORKLINE_LOC_RE = re.compile(r"^\s*-->\s+(.+?):(\d+):(\d+)\s*$")
+
+_RUST_PANIC_RE = re.compile(
+    r"^thread\s+'[^']+'\s+(?:\([^)]+\)\s+)?panicked\s+at\s+((?:[A-Za-z]:[\\/])?[^:\s]+):(\d+):(\d+):?\s*(.*)$"
+)
+_RUST_PANIC_OLD_RE = re.compile(
+    r"^thread\s+'[^']+'\s+(?:\([^)]+\)\s+)?panicked\s+at\s+'([^']+)',\s+((?:[A-Za-z]:[\\/])?[^:\s]+):(\d+):(\d+)\s*$"
+)
+_SIM_CRASH_RE = re.compile(
+    r"(?:^(?:fatal\s+)?internal\s+error\b|segmentation\s+fault|\bSIGSEGV\b|\bSIGABRT\b|Assertion\s+`[^']+'\s+failed)",
+    re.IGNORECASE,
+)
+_IGNORE_FALLBACK_RE = re.compile(
+    r"^note:\s*run\s+with\s+`?(?:RUST_BACKTRACE|RUST_LIB_BACKTRACE)=",
+    re.IGNORECASE,
+)
+
+
+def is_sim_crash_output(raw_log: str | None) -> bool:
+    """True when simulator output shows a host panic, assertion abort, or internal crash."""
+    for raw in (raw_log or "").splitlines():
+        s = strip_sim_prefix(raw.strip())
+        if not s:
+            continue
+        if _RUST_PANIC_RE.match(s) or _RUST_PANIC_OLD_RE.match(s) or _SIM_CRASH_RE.search(s):
+            return True
+    return False
+
 
 _CARET_ONLY_RE = re.compile(r"^\s*\|?\s*[\^~]+\s*$")
 _CASCADE_RE = re.compile(
@@ -256,6 +300,10 @@ _MISSING_IDENT_RES = (
     re.compile(r'unknown identifier\s+["\']([A-Za-z_]\w*)["\']', re.IGNORECASE),
     re.compile(r'identifier\s+["\']([A-Za-z_]\w*)["\']\s+is not declared', re.IGNORECASE),
     re.compile(r'object\s+["\']([A-Za-z_]\w*)["\']\s+is used but not declared', re.IGNORECASE),
+    re.compile(
+        r"(?:undeclared|undefined)\s+(?:identifier|signal|name|type|subprogram|entity)\s+[`'\"]([A-Za-z_]\w*)[`'\"]",
+        re.IGNORECASE,
+    ),
 )
 
 _MISSING_UNIT_RES = (
@@ -551,20 +599,41 @@ def enrich_diagnostics(
         return None
 
     for diag in report.diagnostics:
-        if diag.is_cascade:
+        if diag.is_cascade or diag.stage == "sim_crash":
             continue
         msg = diag.message
         low = msg.lower()
         src_line_text = ""
-        if diag.file and diag.line and Path(diag.file).is_file():
+        file_lines: list[str] = []
+        resolved_diag_file: Path | None = None
+        if diag.file:
+            p_diag = Path(diag.file)
+            if p_diag.is_file():
+                resolved_diag_file = p_diag
+            elif not p_diag.is_absolute() and (root / p_diag).is_file():
+                resolved_diag_file = root / p_diag
+        if diag.line and resolved_diag_file is not None:
             try:
-                file_lines = Path(diag.file).read_text(encoding="utf-8", errors="replace").splitlines()
+                file_lines = resolved_diag_file.read_text(encoding="utf-8", errors="replace").splitlines()
                 if 1 <= diag.line <= len(file_lines):
                     src_line_text = file_lines[diag.line - 1]
+                    if not diag.snippet:
+                        snip: list[str] = []
+                        if diag.line > 1:
+                            s_prev = f"{diag.line - 1:4d} | {file_lines[diag.line - 2]}".rstrip("\r\n")
+                            snip.append(s_prev if len(s_prev) <= 140 else s_prev[:137] + "...")
+                        s_cur = f"{diag.line:4d} | {src_line_text}".rstrip("\r\n")
+                        snip.append(s_cur if len(s_cur) <= 140 else s_cur[:137] + "...")
+                        if diag.col is not None and diag.col >= 1:
+                            caret = "^" * max(1, min(diag.span, 32))
+                            s_caret = f"     | {' ' * (diag.col - 1)}{caret}"
+                            snip.append(s_caret if len(s_caret) <= 140 else s_caret[:137] + "...")
+                        if diag.line < len(file_lines):
+                            s_next = f"{diag.line + 1:4d} | {file_lines[diag.line]}".rstrip("\r\n")
+                            snip.append(s_next if len(s_next) <= 140 else s_next[:137] + "...")
+                        diag.snippet = snip
             except OSError:
                 file_lines = []
-        else:
-            file_lines = []
 
         # 1. Port / generic / elaboration mismatch -> entity declaration lookup
         is_port_or_elab = (
@@ -576,8 +645,9 @@ def enrich_diagnostics(
             or "no formal" in low
             or "port map" in low
             or "generic map" in low
+            or (diag.code or "").upper() in ("E_UNKNOWN_PORT", "E_PORT_MISMATCH")
             or (
-                ("no declaration for" in low or "unknown identifier" in low)
+                ("no declaration for" in low or "unknown identifier" in low or "undeclared identifier" in low)
                 and any(tok in src_line_text.lower() for tok in ("port map", "generic map"))
             )
         )
@@ -614,8 +684,8 @@ def enrich_diagnostics(
                         break
             if ent_name:
                 cands: list[Path] = []
-                if diag.file and Path(diag.file).is_file():
-                    cands.append(Path(diag.file))
+                if resolved_diag_file is not None:
+                    cands.append(resolved_diag_file)
                 for _i, p in unit_in_sources.get(ent_name.lower(), []):
                     if p not in cands:
                         cands.append(p)
@@ -637,7 +707,8 @@ def enrich_diagnostics(
                     m_bad_port = re.search(
                         r"has no (?:port|generic) named\s+['\"]?([A-Za-z_]\w*)['\"]?"
                         r'|no declaration for\s+["\']([A-Za-z_]\w*)["\']'
-                        r'|no visible declaration for\s+([A-Za-z_]\w*)',
+                        r'|no visible declaration for\s+([A-Za-z_]\w*)'
+                        r"|undeclared\s+(?:identifier|port|generic)\s+[`'\"]([A-Za-z_]\w*)[`'\"]",
                         msg,
                         re.IGNORECASE,
                     )
@@ -685,10 +756,10 @@ def enrich_diagnostics(
                         if tbf_close:
                             pkg_name, sym_orig = syms[tbf_close[0]]
                             _append_hint(diag, f"did you mean '{sym_orig}' (from tbf.{pkg_name})?")
-                    if diag.file and Path(diag.file).is_file():
-                        key = str(Path(diag.file))
+                    if resolved_diag_file is not None:
+                        key = str(resolved_diag_file)
                         if key not in local_idents_cache:
-                            local_idents_cache[key] = _local_identifiers(Path(diag.file))
+                            local_idents_cache[key] = _local_identifiers(resolved_diag_file)
                         local_cands = [c for c in local_idents_cache[key] if c != ident_low]
                         close_loc = difflib.get_close_matches(ident_low, local_cands, n=2, cutoff=0.72)
                         if close_loc:
@@ -716,10 +787,15 @@ def enrich_diagnostics(
                         )
                     elif lib_name == "tbf":
                         _append_hint(diag, "ensure the built-in tbf library is compiled (run without skipping tbf)")
+                    elif lib_name == "osvvm":
+                        _append_hint(
+                            diag,
+                            "install OSVVM and set TBF_OSVVM_DIR=/path/to/osvvm or 'osvvm:' in .tbf.yaml",
+                        )
                     else:
                         _append_hint(
                             diag,
-                            f"library '{lib_name}' not mapped — configure 'libs: {{{lib_name}: ...}}' in .tbf.yaml",
+                            f"library '{lib_name}' not mapped — configure 'libraries: {{{lib_name}: ...}}' in .tbf.yaml",
                         )
                     break
         else:
@@ -730,6 +806,11 @@ def enrich_diagnostics(
                 _append_hint(
                     diag,
                     f"vendor unit '{lib_low}.{unit_low}' — map library via --lib {lib_low}=<path> or 'libraries:' in .tbf.yaml",
+                )
+            elif lib_low == "osvvm":
+                _append_hint(
+                    diag,
+                    "install OSVVM and set TBF_OSVVM_DIR=/path/to/osvvm or 'osvvm:' in .tbf.yaml",
                 )
             elif unit_low.startswith("tbf_"):
                 pkgs, _syms = get_tbf_index()
@@ -788,8 +869,61 @@ def enrich_diagnostics(
                 diag,
                 "avoid mixing ieee.std_logic_arith/std_logic_unsigned with ieee.numeric_std (or use -frelaxed)",
             )
+        if (
+            (diag.code or "").upper() == "E_WIDTH_MISMATCH"
+            or "width mismatch" in low
+            or re.search(r"length of value \d+ does not match length of target \d+", low)
+        ):
+            _append_hint(
+                diag,
+                "match vector widths using resize(unsigned(<expr>), <width>) or an explicit slice/concatenation",
+            )
+        if ((diag.code or "").upper() == "E_PARSE_EXPECT" and "expected semi" in low) or "';' expected" in low:
+            _append_hint(diag, "missing ';' at the end of the statement above")
 
     return report
+
+
+def _expand_json_diagnostics(raw_log: str) -> list[str]:
+    stripped_all = (raw_log or "").strip()
+    if stripped_all.startswith("{") and stripped_all.endswith("}"):
+        try:
+            obj = json.loads(stripped_all)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict) and isinstance(obj.get("diagnostics"), list) and obj.get("diagnostics"):
+            out: list[str] = []
+            for item in obj["diagnostics"]:
+                if not isinstance(item, dict):
+                    continue
+                msg_txt = str(item.get("msg") or "").strip()
+                if msg_txt:
+                    out.append(msg_txt)
+                elif item.get("message"):
+                    sev_txt = str(item.get("severity") or "error")
+                    code_txt = f"[{item['code']}]" if item.get("code") else ""
+                    fpath_txt = item.get("file")
+                    line_txt = item.get("line")
+                    col_txt = item.get("col")
+                    if fpath_txt and line_txt:
+                        loc = f"{fpath_txt}:{line_txt}:{col_txt}" if col_txt else f"{fpath_txt}:{line_txt}"
+                        out.append(f"{loc}: {sev_txt}{code_txt}: {item['message']}")
+                    else:
+                        out.append(f"{sev_txt}{code_txt}: {item['message']}")
+            return out
+    expanded: list[str] = []
+    for raw in (raw_log or "").splitlines():
+        s = raw.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                obj = json.loads(s)
+            except ValueError:
+                obj = None
+            if isinstance(obj, dict) and isinstance(obj.get("diagnostics"), list) and obj.get("diagnostics"):
+                expanded.extend(_expand_json_diagnostics(s))
+                continue
+        expanded.append(raw)
+    return expanded
 
 
 def parse_compile_output(
@@ -803,7 +937,7 @@ def parse_compile_output(
     enrich: bool = True,
 ) -> CompileReport:
     """Parse NVC, GHDL, Questa, or Forkline compiler/elaboration diagnostics from ``raw_log``."""
-    lines = (raw_log or "").splitlines()
+    lines = _expand_json_diagnostics(raw_log or "")
     cmd = command
     if not cmd:
         for raw in lines[:10]:
@@ -843,6 +977,7 @@ def parse_compile_output(
                 CompileDiag(
                     stage=_stage_for_msg(default_stage, msg, sev),
                     severity=sev,
+                    code=code.strip() if code else None,
                     message=msg,
                     file=fpath,
                     line=lineno,
@@ -856,11 +991,13 @@ def parse_compile_output(
         mqt = _QUESTA_TOOL_RE.match(stripped)
         if mqt:
             sev = mqt.group(1).lower()
-            msg = f"({mqt.group(2)}) {mqt.group(3).strip()}"
+            code = mqt.group(2).strip()
+            msg = f"({code}) {mqt.group(3).strip()}"
             diagnostics.append(
                 CompileDiag(
                     stage=_stage_for_msg(default_stage, msg, sev),
                     severity=sev,
+                    code=code,
                     message=msg,
                     is_cascade=bool(_CASCADE_RE.search(msg)),
                 )
@@ -941,7 +1078,31 @@ def parse_compile_output(
             i = j
             continue
 
-        # 4. GHDL diagnostic: `file.vhd:line[:col]:error: msg`
+        # 4. Forkline inline diagnostic: `file.vhd:line[:col]: error[E_...]: msg`
+        mfi = _FORKLINE_INLINE_RE.match(stripped)
+        if mfi:
+            fpath = mfi.group(1).strip()
+            lineno = int(mfi.group(2))
+            col = int(mfi.group(3)) if mfi.group(3) else None
+            sev = mfi.group(4).lower()
+            code = mfi.group(5).strip()
+            msg = mfi.group(6).strip()
+            diagnostics.append(
+                CompileDiag(
+                    stage=_stage_for_msg(default_stage, msg, sev),
+                    severity=sev,
+                    code=code,
+                    message=msg,
+                    file=fpath,
+                    line=lineno,
+                    col=col,
+                    is_cascade=bool(_CASCADE_RE.search(msg)),
+                )
+            )
+            i += 1
+            continue
+
+        # 5. GHDL diagnostic: `file.vhd:line[:col]:error: msg`
         mg = _GHDL_LOC_RE.match(stripped)
         if mg:
             fpath = mg.group(1).strip()
@@ -963,7 +1124,7 @@ def parse_compile_output(
                 nxt = strip_sim_prefix(lines[j].strip())
                 if not nxt:
                     break
-                if _GHDL_LOC_RE.match(nxt) or _NVC_START_RE.match(nxt):
+                if _FORKLINE_INLINE_RE.match(nxt) or _GHDL_LOC_RE.match(nxt) or _NVC_START_RE.match(nxt):
                     break
                 mgn = _GHDL_NOTE_RE.match(nxt)
                 if mgn:
@@ -982,7 +1143,7 @@ def parse_compile_output(
             i = j
             continue
 
-        # 5. GHDL/NVC fileless tool error
+        # 6. GHDL/NVC fileless tool error
         mgt = _GHDL_TOOL_RE.match(stripped)
         if mgt:
             sev = mgt.group(2).lower()
@@ -998,7 +1159,7 @@ def parse_compile_output(
             i += 1
             continue
 
-        # 6. Forkline error: `error[E_...]: msg` + optional `--> file:line:col`
+        # 7. Forkline error: `error[E_...]: msg` + optional `--> file:line:col`
         mf = _FORKLINE_ERR_RE.match(stripped)
         if mf:
             code = mf.group(1)
@@ -1006,6 +1167,7 @@ def parse_compile_output(
             diag = CompileDiag(
                 stage=_stage_for_msg(default_stage, msg, "error"),
                 severity="error",
+                code=code.strip() if code else None,
                 message=msg,
                 is_cascade=bool(_CASCADE_RE.search(msg)),
             )
@@ -1020,6 +1182,65 @@ def parse_compile_output(
             i += 1
             continue
 
+        # 7. Simulator panic / internal crash (Forkline Rust panic, abort, segfault)
+        mrp = _RUST_PANIC_RE.match(stripped)
+        if mrp:
+            fpath, lineno, colno, tail_msg = mrp.group(1), int(mrp.group(2)), int(mrp.group(3)), mrp.group(4).strip()
+            if not tail_msg:
+                k = i + 1
+                while k < n:
+                    nxt = strip_sim_prefix(lines[k].strip())
+                    if not nxt:
+                        k += 1
+                        continue
+                    if not _IGNORE_FALLBACK_RE.match(nxt) and not _RUST_PANIC_RE.match(nxt):
+                        tail_msg = nxt
+                        i = k
+                    break
+            pmsg = f"simulator panic: {tail_msg}" if tail_msg else "simulator panic"
+            diagnostics.append(
+                CompileDiag(
+                    stage="sim_crash",
+                    severity="fatal",
+                    message=pmsg,
+                    file=fpath,
+                    line=lineno,
+                    col=colno,
+                    notes=["simulator internal crash (not a VHDL error)"],
+                )
+            )
+            i += 1
+            continue
+
+        mrpo = _RUST_PANIC_OLD_RE.match(stripped)
+        if mrpo:
+            tail_msg, fpath, lineno, colno = mrpo.group(1).strip(), mrpo.group(2), int(mrpo.group(3)), int(mrpo.group(4))
+            diagnostics.append(
+                CompileDiag(
+                    stage="sim_crash",
+                    severity="fatal",
+                    message=f"simulator panic: {tail_msg}" if tail_msg else "simulator panic",
+                    file=fpath,
+                    line=lineno,
+                    col=colno,
+                    notes=["simulator internal crash (not a VHDL error)"],
+                )
+            )
+            i += 1
+            continue
+
+        if _SIM_CRASH_RE.search(stripped):
+            diagnostics.append(
+                CompileDiag(
+                    stage="sim_crash",
+                    severity="fatal",
+                    message=stripped,
+                    notes=["simulator internal crash (not a VHDL error)"],
+                )
+            )
+            i += 1
+            continue
+
         i += 1
 
     # Fallback when raw_log contains tool failure text but no standard compiler diagnostic matched.
@@ -1029,14 +1250,14 @@ def parse_compile_output(
             s = strip_sim_prefix(raw.strip())
             if not s or _CARET_ONLY_RE.match(s) or _CMD_HDR_RE.match(s):
                 continue
-            if _ELAB_CACHE_HDR_RE.match(s):
+            if _ELAB_CACHE_HDR_RE.match(s) or _IGNORE_FALLBACK_RE.match(s):
                 continue
             fallback_line = s
             break
         if not fallback_line:
             for raw in lines:
                 s = strip_sim_prefix(raw.strip())
-                if s and not _CARET_ONLY_RE.match(s):
+                if s and not _CARET_ONLY_RE.match(s) and not _IGNORE_FALLBACK_RE.match(s):
                     fallback_line = s
                     break
         if fallback_line:
@@ -1066,6 +1287,7 @@ def parse_compile_output(
 
     report = CompileReport(
         stage=rep_stage,
+        sim=sim,
         command=cmd,
         diagnostics=deduped,
         total_errors=len(deduped),

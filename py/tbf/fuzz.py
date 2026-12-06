@@ -656,6 +656,11 @@ def cmd_fuzz(args) -> int:
 
     Exit 2 when no seed ``--script`` was given.
     """
+    if getattr(args, "sim", None) == "forkline":
+        from .commands.forkline_cmds import cmd_forkline_fuzz
+
+        return cmd_forkline_fuzz(args)
+
     script = getattr(args, "script", None)
     if not script:
         print("tbf: fuzz: a seed --script is required", file=sys.stderr)

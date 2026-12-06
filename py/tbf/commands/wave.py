@@ -184,6 +184,25 @@ def _inject_wave_flags(sim_name: str, argv: list[str], wave: str) -> list[str]:
                 out[idx + 1] = prefix + out[idx + 1]
                 break
         return out
+    if sim_name == "forkline":
+        cleaned: list[str] = []
+        skip_next = False
+        for arg in out:
+            if skip_next:
+                skip_next = False
+                continue
+            if arg in ("--wave", "--fst"):
+                skip_next = True
+                continue
+            if arg.startswith("--wave=") or arg.startswith("--fst="):
+                continue
+            cleaned.append(arg)
+        if "sim" in cleaned:
+            idx = cleaned.index("sim") + 1
+            cleaned[idx:idx] = ["--wave", wave]
+        else:
+            cleaned.extend(["--wave", wave])
+        return cleaned
     return out
 
 
@@ -529,6 +548,15 @@ def _wave_artifact(sim_name: str, workdir: Path) -> tuple[str | None, int | None
     if requested is not None:
         window = _FAIL_WAVE_WINDOW_NS if (sim_name == "fork" or not passed) else None
         return str(requested), window
+    if sim_name == "forkline":
+        woe = os.environ.get("TBF_FORKLINE_WAVE_ON_ERROR", "").strip()
+        if woe:
+            woe_path = Path(woe)
+            if not woe_path.is_absolute():
+                woe_path = (Path(workdir) / woe_path).resolve()
+            if woe_path.is_file() and woe_path.stat().st_size > 0:
+                return str(woe_path), _FAIL_WAVE_WINDOW_NS
+        return None, None
     if sim_name != "fork":
         return None, None
     wave = workdir / "fail.fst"

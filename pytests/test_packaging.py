@@ -21,7 +21,7 @@ def test_root_pyproject_metadata_and_data_files() -> None:
 
     proj = doc["project"]
     assert proj["name"] == "tbf-vhdl"
-    assert proj["version"] == "1.2.0"
+    assert proj["version"] == "1.3.0"
     py_doc = tomllib.loads((ROOT / "py" / "pyproject.toml").read_text(encoding="utf-8"))
     assert py_doc["project"]["version"] == proj["version"]
     assert tbf.__version__ == proj["version"]
@@ -38,9 +38,10 @@ def test_root_pyproject_metadata_and_data_files() -> None:
     data_files = ts["data-files"]
     src_listed = set(data_files["share/tbf/src"])
     compat_listed = set(data_files["share/tbf/adapters/vunit_compat"])
+    adapters_listed = set(data_files["share/tbf/adapters"])
     data_listed = set(data_files["share/tbf/data"])
 
-    for rel in (*src_listed, *compat_listed, *data_listed):
+    for rel in (*src_listed, *compat_listed, *adapters_listed, *data_listed):
         assert (ROOT / rel).is_file(), f"missing packaged data file: {rel}"
 
     disk_src = {f"src/{p.name}" for p in (ROOT / "src").glob("*.vhd")} | {"src/manifest.txt"}
@@ -48,6 +49,9 @@ def test_root_pyproject_metadata_and_data_files() -> None:
 
     disk_compat = {f"adapters/vunit_compat/{p.name}" for p in (ROOT / "adapters" / "vunit_compat").glob("*.vhd")}
     assert disk_compat <= compat_listed
+
+    disk_adapters = {f"adapters/{p.name}" for p in (ROOT / "adapters").glob("*.vhd")}
+    assert disk_adapters <= adapters_listed
 
     disk_data = {f"data/{p.name}" for p in (ROOT / "data").iterdir() if p.is_file()}
     assert disk_data <= data_listed

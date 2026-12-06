@@ -29,14 +29,7 @@ the check. Raise the alert with `Alert` after `SetAlertStopCount` if you use
 `adapters/examples/tb_tbf_osvvm.vhd` covers three bins and checks alerts.
 `g_FAIL=1` calls `Alert` so the run fails.
 
-OSVVM sources ship inside the VUnit package
-(`vunit/vhdl/osvvm/`). Compile them into library `osvvm` before the adapter.
-VUnit's own list skips `*2019*` files, `AlertLogPkg_body_BVUL.vhd`, and
-`VendorCovApiPkg_Aldec.vhd` on GHDL and NVC. A minimal order that reaches
-`CoveragePkg` is: `NamePkg`, `OsvvmGlobalPkg`, `TranscriptPkg`, `TextUtilPkg`,
-`VendorCovApiPkg`, `ResolutionPkg`, `MessageListPkg`, `AlertLogPkg`,
-`NameStorePkg`, `SortListPkg_int`, `RandomBasePkg`, `RandomProcedurePkg`,
-`RandomPkg`, `CoveragePkg`.
+When `tbf run` detects `library osvvm;` in resolved sources, `tbf` automatically locates OSVVM (via `TBF_OSVVM_DIR`, `.tbf.yaml` `osvvm_dir:`, installed `vunit/vhdl/osvvm`, or sibling checkout) and compiles/caches library `osvvm` for NVC/GHDL/fork. If OSVVM sources ship inside the VUnit package (`vunit/vhdl/osvvm/`), compile order skips `*2019*` files, `AlertLogPkg_body_BVUL.vhd`, and `VendorCovApiPkg_Aldec.vhd` on GHDL and NVC. A minimal order that reaches `CoveragePkg` is: `NamePkg`, `OsvvmGlobalPkg`, `TranscriptPkg`, `TextUtilPkg`, `VendorCovApiPkg`, `ResolutionPkg`, `MessageListPkg`, `AlertLogPkg`, `NameStorePkg`, `SortListPkg_int`, `RandomBasePkg`, `RandomProcedurePkg`, `RandomPkg`, `CoveragePkg`.
 
 ## VUnit (`tbf_vunit_pkg`)
 
@@ -62,8 +55,12 @@ context vunit_lib.vunit_context;
 ```
 
 `vunit_context` makes `runner`, `test_runner_setup`, `test_runner_cleanup`,
-`test_suite`, `run`, `check`, and `check_equal` visible. `test_runner_setup`
-calls `tbf_init` with `allow_no_checks => true`. `while test_suite` walks
+`test_runner_watchdog`, `output_path`, `tb_path`, `active_python_runner`,
+`test_suite`, `run`, `check`, and `check_equal` visible. `tbf` automatically
+injects `runner_cfg` (`tb path`, `output path`, `active python runner`) and
+`tb_path` generics when declared by the entity. `test_runner_setup` calls
+`tbf_init` with `allow_no_checks => true`; `test_runner_watchdog` tracks the
+timeout budget per active `run()` branch. `while test_suite` walks
 every `run("name")` in the loop, including an `if` / `elsif` chain.
 `run("name")` calls `tbf_run`, which calls `tbf_test` when the name matches
 the `tbf_run.cfg` filter, so `tbf run <tb>::<name>` runs that branch and
@@ -117,8 +114,9 @@ is the laptop bat (`questa/Run-TbfQuesta.bat`); this shim is not on that list.
 
 ## probe
 
-There is no `tbf_probe_pkg`. The probe tree exposes a foreign VHDL API
-(`probe_pkg`: force, deposit, expect) for designs that already link library
-`probe`. It does not define a marker or report line that a simulator should
-print for probe to parse. Probe reads `tbf_summary.json` and waveforms
-(`probe run-nvc`, `probe triage`) without a tbf package.
+`adapters/tbf_probe_pkg.vhd` provides optional lightweight marker procedures
+(`tbf_probe_mark`, `tbf_probe_dump_on_fail`) that emit `TBF PROBE MARK` /
+`TBF PROBE SIGNAL` log lines with no `probe` library dependency. The probe tree
+itself exposes the foreign VHDL API (`probe_pkg`: force, deposit, expect) for
+designs that already link library `probe`. Probe reads `tbf_summary.json` and
+waveforms (`probe run-nvc`, `probe triage`) even without a tbf package.
