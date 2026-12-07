@@ -21,12 +21,12 @@ def test_root_pyproject_metadata_and_data_files() -> None:
 
     proj = doc["project"]
     assert proj["name"] == "tbf-vhdl"
-    assert proj["version"] == "1.3.0"
+    assert proj["version"] == "1.4.0"
     py_doc = tomllib.loads((ROOT / "py" / "pyproject.toml").read_text(encoding="utf-8"))
     assert py_doc["project"]["version"] == proj["version"]
     assert tbf.__version__ == proj["version"]
     assert tbf_cosim.__version__ == proj["version"]
-    assert proj["scripts"]["tbf"] == "tbf.cli:main"
+    assert proj["scripts"]["tbf"] == "tbf._entry:main"
     assert proj["scripts"]["tbf-flow"] == "tbf_flow.cli:main"
     assert proj["scripts"]["tbf-mcp"] == "tbf.mcp_server:main"
     assert proj["entry-points"]["pytest11"]["tbf_cosim"] == "tbf_cosim.pytest_plugin"

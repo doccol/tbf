@@ -15,7 +15,7 @@ from .session import RunResult, Session
 from .shm import TbfShm
 from .sims import Sim, available_sims, get_sim
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 __all__ = [
     "CosimServer",

@@ -30,7 +30,7 @@ from _tbf_cli_util import REPO, have, run_tbf, sim_params
 
 LIB = tbf_lib_dir()
 
-_GHDL_MISSING = shutil.which("ghdl") is None and not Path.home() / ".local" / "bin" / "ghdl".exists()
+_GHDL_MISSING = shutil.which("ghdl") is None and not (Path.home() / ".local" / "bin" / "ghdl").exists()
 needs_ghdl = pytest.mark.skipif(_GHDL_MISSING, reason="ghdl is not on PATH")
 needs_git = pytest.mark.skipif(not git_works(), reason="git does not run in this environment")
 

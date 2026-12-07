@@ -147,19 +147,42 @@ def cmd_slice(args) -> int:
     if not isinstance(res.payload, dict):
         return _emit_err("slice", res, args, workdir, top=tb, src=src)
 
+    from tbf.rtl_loc import compact_path, read_source_line
+
+    base_cwd = getattr(args, "_start_cwd", None)
     payload = dict(res.payload)
     hops = payload.get("hops") if isinstance(payload.get("hops"), list) else []
     ok = res.returncode == 0 and bool(payload.get("ok", True))
     status = "PASS" if ok else "FAIL"
     _write_json_artifact(workdir, "tbf_slice.json", payload)
 
-    lines = [f"tbf: slice {status} tb={tb} sig={payload.get('sig', sig)} hops={len(hops)}"]
-    for h in hops[:8]:
-        if isinstance(h, dict):
-            lines.append(
-                f"  @{h.get('time_ns', '?')}ns {h.get('path', '?')} [{h.get('kind', '?')}] "
-                f"{h.get('file') or ''}:{h.get('line') or ''}"
-            )
+    fmt = (getattr(args, "format", "human") or "human").lower()
+    if fmt == "llm":
+        lines = [f"SLICE {status} tb={tb} sig={payload.get('sig', sig)} hops={len(hops)}"]
+        prim_snip: str | None = None
+        for h in hops[:6]:
+            if isinstance(h, dict):
+                disp_f = compact_path(h.get("file"), base_cwd)
+                loc = f" {disp_f}:{h['line']}" if (disp_f and h.get("line")) else ""
+                lines.append(f"- @{h.get('time_ns', '?')}ns {h.get('path', '?')} [{h.get('kind', '?')}]{loc}")
+                if prim_snip is None:
+                    snip = h.get("snippet")
+                    if snip and h.get("line"):
+                        prim_snip = f"{h['line']} | {str(snip).strip()}"[:120]
+                    elif h.get("file") and h.get("line"):
+                        prim_snip = read_source_line(h["file"], h["line"])
+        if prim_snip:
+            lines.append(f"src: {prim_snip}")
+        lines.append(f"artifact: {workdir / 'tbf_slice.json'}")
+        lines = lines[:12]
+    else:
+        lines = [f"tbf: slice {status} tb={tb} sig={payload.get('sig', sig)} hops={len(hops)}"]
+        for h in hops[:8]:
+            if isinstance(h, dict):
+                lines.append(
+                    f"  @{h.get('time_ns', '?')}ns {h.get('path', '?')} [{h.get('kind', '?')}] "
+                    f"{h.get('file') or ''}:{h.get('line') or ''}"
+                )
 
     out_payload = {
         "status": status,
@@ -170,13 +193,14 @@ def cmd_slice(args) -> int:
         "hops": hops,
         "forkline": payload,
     }
-    emit_format(getattr(args, "format", "human"), lines, out_payload)
+    emit_format(fmt, lines, out_payload)
     return 0 if ok else 1
 
 
 def cmd_diff(args) -> int:
     """CLI entry for ``tbf verify diff``."""
     from tbf.forkline_native import run_forkline_diff
+    from tbf.rtl_loc import compact_path, read_source_line
 
     bad = _check_forkline_only(args, "diff")
     if bad is not None:
@@ -191,6 +215,7 @@ def cmd_diff(args) -> int:
 
     workdir = _resolve_workdir(args, "diff", tb)
     src, generics = _src_and_generics(args)
+    base_cwd = getattr(args, "_start_cwd", None)
 
     try:
         res = run_forkline_diff(
@@ -199,7 +224,7 @@ def cmd_diff(args) -> int:
             inject=inject,
             at=at,
             src=src,
-            start_cwd=getattr(args, "_start_cwd", None),
+            start_cwd=base_cwd,
             stop=getattr(args, "stop_time", None),
             bit=getattr(args, "bit", None),
             sig=getattr(args, "sig", None),
@@ -223,15 +248,37 @@ def cmd_diff(args) -> int:
     chain = payload.get("chain") if isinstance(payload.get("chain"), list) else []
     divergent = payload.get("divergent_at_t") if isinstance(payload.get("divergent_at_t"), list) else []
 
-    lines = [
-        f"tbf: diff {status} tb={tb} inject={inject}@{at} t_div_ns={t_div_ns} "
-        f"chain={len(chain)} class={payload.get('class', 'none')}"
-    ]
-    if root:
-        lines.append(
-            f"  root: {root.get('path', '?')} @{root.get('t_ns', '?')}ns "
-            f"{root.get('file') or ''}:{root.get('line') or ''}"
-        )
+    fmt = (getattr(args, "format", "human") or "human").lower()
+    if fmt == "llm":
+        lines = [
+            f"DIFF {status} tb={tb} inject={inject}@{at} t_div_ns={t_div_ns} "
+            f"chain={len(chain)} class={payload.get('class', 'none')}"
+        ]
+        if root:
+            disp_f = compact_path(root.get("file"), base_cwd)
+            loc = f"{disp_f}:{root['line']} " if (disp_f and root.get("line")) else ""
+            lines.append(f"root: {loc}{root.get('path', '?')} @{root.get('t_ns', '?')}ns")
+            snip = root.get("snippet")
+            src_ln = f"{root['line']} | {str(snip).strip()}"[:120] if (snip and root.get("line")) else read_source_line(root.get("file"), root.get("line"))
+            if src_ln:
+                lines.append(f"src: {src_ln}")
+        for h in chain[:4]:
+            if isinstance(h, dict):
+                df = compact_path(h.get("file"), base_cwd)
+                hloc = f" {df}:{h['line']}" if (df and h.get("line")) else ""
+                lines.append(f"- @{h.get('time_ns', '?')}ns {h.get('path', '?')}{hloc}")
+        lines.append(f"artifact: {workdir / 'tbf_diff.json'}")
+        lines = lines[:12]
+    else:
+        lines = [
+            f"tbf: diff {status} tb={tb} inject={inject}@{at} t_div_ns={t_div_ns} "
+            f"chain={len(chain)} class={payload.get('class', 'none')}"
+        ]
+        if root:
+            lines.append(
+                f"  root: {root.get('path', '?')} @{root.get('t_ns', '?')}ns "
+                f"{root.get('file') or ''}:{root.get('line') or ''}"
+            )
 
     out_payload = {
         "status": status,
@@ -244,13 +291,14 @@ def cmd_diff(args) -> int:
         "divergent_at_t": divergent,
         "forkline": payload,
     }
-    emit_format(getattr(args, "format", "human"), lines, out_payload)
+    emit_format(fmt, lines, out_payload)
     return 0 if ok else 1
 
 
 def cmd_fix(args) -> int:
     """CLI entry for ``tbf verify fix``."""
     from tbf.forkline_native import run_forkline_fix
+    from tbf.rtl_loc import compact_path
 
     bad = _check_forkline_only(args, "fix")
     if bad is not None:
@@ -271,13 +319,14 @@ def cmd_fix(args) -> int:
 
     workdir = _resolve_workdir(args, "fix", top)
     src, generics = _src_and_generics(args)
+    base_cwd = getattr(args, "_start_cwd", None)
 
     try:
         res = run_forkline_fix(
             top,
             workdir,
             src=src,
-            start_cwd=getattr(args, "_start_cwd", None),
+            start_cwd=base_cwd,
             stop=getattr(args, "stop_time", None),
             scope=getattr(args, "scope", None),
             file_filter=getattr(args, "file_filter", None),
@@ -305,13 +354,32 @@ def cmd_fix(args) -> int:
     status = "PASS" if ok else "FAIL"
     _write_json_artifact(workdir, "tbf_fix.json", payload)
 
-    lines = [
-        f"tbf: fix {status} top={top} already_passing={already_passing} "
-        f"patches={len(patches)} tested={payload.get('candidates_tested', 0)}"
-    ]
-    for p in patches[:3]:
-        if isinstance(p, dict):
-            lines.append(f"  patch {p.get('file', '?')}:{p.get('line', '?')} rule={p.get('rule', '?')}")
+    fmt = (getattr(args, "format", "human") or "human").lower()
+    if fmt == "llm":
+        lines = [
+            f"FIX {status} top={top} already_passing={already_passing} "
+            f"patches={len(patches)} tested={payload.get('candidates_tested', 0)}"
+        ]
+        for p in patches[:3]:
+            if isinstance(p, dict):
+                disp_f = compact_path(p.get("file"), base_cwd) or str(p.get("file") or "?")
+                lines.append(f"patch: {disp_f}:{p.get('line', '?')} rule={p.get('rule', '?')}")
+                if p.get("original_line"):
+                    lines.append(f"  - {str(p['original_line']).strip()[:120]}")
+                if p.get("patched_line"):
+                    lines.append(f"  + {str(p['patched_line']).strip()[:120]}")
+        if not ok:
+            lines.append(f"next: inspect {workdir / 'tbf_fix.json'} or try --cycles / --scope")
+        lines.append(f"artifact: {workdir / 'tbf_fix.json'}")
+        lines = lines[:12]
+    else:
+        lines = [
+            f"tbf: fix {status} top={top} already_passing={already_passing} "
+            f"patches={len(patches)} tested={payload.get('candidates_tested', 0)}"
+        ]
+        for p in patches[:3]:
+            if isinstance(p, dict):
+                lines.append(f"  patch {p.get('file', '?')}:{p.get('line', '?')} rule={p.get('rule', '?')}")
 
     out_payload = {
         "status": status,
@@ -324,7 +392,7 @@ def cmd_fix(args) -> int:
         "candidates_tested": payload.get("candidates_tested", 0),
         "forkline": payload,
     }
-    emit_format(getattr(args, "format", "human"), lines, out_payload)
+    emit_format(fmt, lines, out_payload)
     return 0 if ok else 1
 
 
@@ -379,13 +447,27 @@ def cmd_mine(args) -> int:
     status = "PASS" if ok else "FAIL"
     _write_json_artifact(workdir, "tbf_mine.json", payload)
 
-    lines = [
-        f"tbf: mine {status} tb={tb} samples={payload.get('samples', 0)} "
-        f"signals={payload.get('signals_observed', 0)} invariants={inv_count}"
-    ]
-    for inv in invs[:8]:
-        if isinstance(inv, dict):
-            lines.append(f"  {inv.get('text') or inv.get('expr') or inv}")
+    fmt = (getattr(args, "format", "human") or "human").lower()
+    if fmt == "llm":
+        lines = [
+            f"MINE {status} tb={tb} samples={payload.get('samples', 0)} "
+            f"signals={payload.get('signals_observed', 0)} invariants={inv_count}"
+        ]
+        for inv in invs[:6]:
+            if isinstance(inv, dict):
+                lines.append(f"- {inv.get('text') or inv.get('expr') or inv}"[:160])
+        if emit_hw_monitor:
+            lines.append(f"hw_monitor: {emit_hw_monitor}")
+        lines.append(f"artifact: {workdir / 'tbf_mine.json'}")
+        lines = lines[:12]
+    else:
+        lines = [
+            f"tbf: mine {status} tb={tb} samples={payload.get('samples', 0)} "
+            f"signals={payload.get('signals_observed', 0)} invariants={inv_count}"
+        ]
+        for inv in invs[:8]:
+            if isinstance(inv, dict):
+                lines.append(f"  {inv.get('text') or inv.get('expr') or inv}")
 
     out_payload = {
         "status": status,
@@ -399,7 +481,7 @@ def cmd_mine(args) -> int:
         "emit_hw_monitor": getattr(args, "emit_hw_monitor", None),
         "forkline": payload,
     }
-    emit_format(getattr(args, "format", "human"), lines, out_payload)
+    emit_format(fmt, lines, out_payload)
     return 0 if ok else 1
 
 
@@ -456,20 +538,30 @@ def cmd_hw_replay(args) -> int:
     status = "PASS" if ok else "FAIL"
     _write_json_artifact(workdir, "tbf_hw_replay.json", payload)
 
-    lines = [
-        f"tbf: hw-replay {status} capture={Path(str(capture)).name} "
-        f"top={top or '-'} tb_out={payload.get('tb_out') or emit_tb or '-'}"
-    ]
+    tb_out = payload.get("tb_out") or (str(emit_tb) if emit_tb else None)
+    fmt = (getattr(args, "format", "human") or "human").lower()
+    if fmt == "llm":
+        lines = [
+            f"HW-REPLAY {status} capture={Path(str(capture)).name} top={top or '-'} tb_out={tb_out or '-'}"
+        ]
+        if tb_out:
+            lines.append(f"tb_out: {tb_out}")
+        lines.append(f"artifact: {workdir / 'tbf_hw_replay.json'}")
+    else:
+        lines = [
+            f"tbf: hw-replay {status} capture={Path(str(capture)).name} "
+            f"top={top or '-'} tb_out={tb_out or '-'}"
+        ]
     out_payload = {
         "status": status,
         "capture": str(capture),
         "top": top,
         "sim": "forkline",
         "workdir": str(workdir),
-        "tb_out": payload.get("tb_out") or (str(emit_tb) if emit_tb else None),
+        "tb_out": tb_out,
         "forkline": payload,
     }
-    emit_format(getattr(args, "format", "human"), lines, out_payload)
+    emit_format(fmt, lines, out_payload)
     return 0 if ok else 1
 
 
@@ -599,11 +691,40 @@ def cmd_forkline_formal(args) -> int:
 
     status = "PASS" if ok else "FAIL"
 
+    from tbf.rtl_loc import locate_psl_assertions, locate_signal
+
+    base_cwd = getattr(args, "_start_cwd", None)
+    loc_srcs = list(src or []) or [
+        tok for tok in res.argv[1:] if not tok.startswith("-") and tok.lower().endswith((".vhd", ".vhdl")) and "forkline-tbf" not in tok
+    ]
+    loc_info: dict[str, Any] | None = None
+    if not ok and loc_srcs:
+        if psl:
+            psl_hits = locate_psl_assertions(loc_srcs, top=top, base_cwd=base_cwd)
+            if psl_hits:
+                fprop = str(payload.get("failing_property") or "").strip().lower()
+                if fprop:
+                    matched = next(
+                        (h for h in psl_hits if fprop in h["property"].lower() or h["property"].lower() in fprop),
+                        None,
+                    )
+                    loc_info = matched or psl_hits[0]
+                else:
+                    loc_info = psl_hits[0]
+        elif target:
+            tsig = str(target).split("=", 1)[0].strip()
+            loc_info = locate_signal(tsig, loc_srcs, base_cwd=base_cwd)
+
     if fmt == "llm":
         lines = [
             f"FORMAL {status} top={top} mode={mode} status={solver_status or '-'} "
             f"solver={payload.get('solver') or solver or 'none'} psl_props={psl_props}"
         ]
+        if loc_info:
+            prop_s = f": {loc_info['property'][:120]}" if loc_info.get("property") else ""
+            lines.append(f"- {loc_info['display_file']}:{loc_info['line']}{prop_s}")
+            if loc_info.get("snippet"):
+                lines.append(f"src: {loc_info['snippet']}")
         if payload.get("failing_property"):
             lines.append(f"failing_property: {payload['failing_property']}")
         if payload.get("witness_cycle") is not None:
@@ -611,6 +732,7 @@ def cmd_forkline_formal(args) -> int:
         if not ok:
             lines.append(f"next: inspect {workdir / 'tbf_formal.json'} or try: tbf verify fix {top} --psl")
         lines.append(f"artifact: {workdir / 'tbf_formal.json'}")
+        lines = lines[:12]
     else:
         lines = [
             f"tbf: formal {status} top={top} mode={mode} status={solver_status or '-'} "
@@ -623,6 +745,7 @@ def cmd_forkline_formal(args) -> int:
         "mode": mode,
         "solver": payload.get("solver") or solver,
         "solver_status": solver_status,
+        "location": loc_info,
         "workdir": str(workdir),
         "forkline": payload,
     }
@@ -633,6 +756,7 @@ def cmd_forkline_formal(args) -> int:
 def cmd_eq(args) -> int:
     """CLI entry for ``tbf verify eq``."""
     from tbf.forkline_native import run_forkline_eq
+    from tbf.rtl_loc import locate_entity_output_assignment
 
     bad = _check_forkline_only(args, "eq")
     if bad is not None:
@@ -651,6 +775,7 @@ def cmd_eq(args) -> int:
     workdir = _resolve_workdir(args, "eq", f"{ref}_vs_{impl}")
     workdir.mkdir(parents=True, exist_ok=True)
     src, generics = _src_and_generics(args)
+    base_cwd = getattr(args, "_start_cwd", None)
     smt2_out: str | None = None
     if not want_solve:
         out_raw = getattr(args, "out", None)
@@ -666,7 +791,7 @@ def cmd_eq(args) -> int:
             impl,
             workdir,
             src=src,
-            start_cwd=getattr(args, "_start_cwd", None),
+            start_cwd=base_cwd,
             ref_arch=getattr(args, "ref_arch", None),
             impl_arch=getattr(args, "impl_arch", None),
             cycles=getattr(args, "cycles", None),
@@ -696,22 +821,39 @@ def cmd_eq(args) -> int:
     _write_json_artifact(workdir, "tbf_eq.json", payload)
 
     eq_status = str(payload.get("status") or ("emitted" if not want_solve else "unknown"))
+    matched_in = payload.get("matched_inputs") or []
+    matched_out = payload.get("matched_outputs") or []
+    loc_srcs = list(src or []) or [
+        tok for tok in res.argv[1:] if not tok.startswith("-") and tok.lower().endswith((".vhd", ".vhdl")) and "forkline-tbf" not in tok
+    ]
+    impl_loc: dict[str, Any] | None = None
+    ref_loc: dict[str, Any] | None = None
+    if not ok and loc_srcs:
+        out_ports = [str(x) for x in matched_out] if matched_out else None
+        impl_loc = locate_entity_output_assignment(impl, out_ports, loc_srcs, base_cwd=base_cwd)
+        ref_loc = locate_entity_output_assignment(ref, out_ports, loc_srcs, base_cwd=base_cwd)
+
     fmt = (getattr(args, "format", "human") or "human").lower()
     if fmt == "llm":
-        matched_in = payload.get("matched_inputs") or []
-        matched_out = payload.get("matched_outputs") or []
         lines = [
             f"EQ {status} ref={ref} impl={impl} result={eq_status} "
             f"solver={payload.get('solver') or solver or 'none'} cycles={payload.get('cycles', '-')} wall_ms={payload.get('wall_ms', 0)}"
         ]
         if matched_in or matched_out:
             lines.append(f"ports: in=[{','.join(str(x) for x in matched_in)}] out=[{','.join(str(x) for x in matched_out)}]")
+        if impl_loc:
+            lines.append(f"impl: {impl_loc['display_file']}:{impl_loc['line']} (port {impl_loc['port']})")
+            if impl_loc.get("snippet"):
+                lines.append(f"src: {impl_loc['snippet']}")
+        if ref_loc:
+            lines.append(f"ref: {ref_loc['display_file']}:{ref_loc['line']} (port {ref_loc['port']})")
         if not ok:
             lines.append(
                 f"hint: equivalence failed for {ref} vs {impl} on out=[{','.join(str(x) for x in matched_out)}] within {payload.get('cycles', '?')} cycle(s)"
             )
             lines.append(f"next: narrow comparison with --output <PORT> or inspect {workdir / 'tbf_eq.json'}")
         lines.append(f"artifact: {workdir / 'tbf_eq.json'}")
+        lines = lines[:12]
     else:
         lines = [
             f"tbf: eq {status} ref={ref} impl={impl} result={eq_status} solver={payload.get('solver') or solver or 'none'}"
@@ -723,6 +865,8 @@ def cmd_eq(args) -> int:
         "sim": "forkline",
         "eq_status": eq_status,
         "solver": payload.get("solver") or solver,
+        "impl_location": impl_loc,
+        "ref_location": ref_loc,
         "workdir": str(workdir),
         "forkline": payload,
     }
@@ -782,11 +926,25 @@ def cmd_close(args) -> int:
     sat_witnesses = int(payload.get("sat_witnesses") or 0)
     replay_verified = int(payload.get("replay_verified") or 0)
     unsat = int(payload.get("unsat_unreachable") or 0)
+    holes = payload.get("holes") if isinstance(payload.get("holes"), list) else []
 
-    lines = [
-        f"tbf: close {status} top={top} holes={holes_found} sat={sat_witnesses} "
-        f"replay_verified={replay_verified} unsat={unsat}"
-    ]
+    fmt = (getattr(args, "format", "human") or "human").lower()
+    if fmt == "llm":
+        lines = [
+            f"CLOSE {status} top={top} holes={holes_found} sat={sat_witnesses} "
+            f"replay_verified={replay_verified} unsat={unsat}"
+        ]
+        for h in holes[:4]:
+            if isinstance(h, dict):
+                lines.append(f"- {h.get('signal', '?')}={h.get('target_state', '?')} [{h.get('status', '?')}]")
+        lines.append(f"out_dir: {out_dir}")
+        lines.append(f"artifact: {workdir / 'tbf_close.json'}")
+        lines = lines[:12]
+    else:
+        lines = [
+            f"tbf: close {status} top={top} holes={holes_found} sat={sat_witnesses} "
+            f"replay_verified={replay_verified} unsat={unsat}"
+        ]
     out_payload = {
         "status": status,
         "top": top,
@@ -799,5 +957,5 @@ def cmd_close(args) -> int:
         "unsat_unreachable": unsat,
         "forkline": payload,
     }
-    emit_format(getattr(args, "format", "human"), lines, out_payload)
+    emit_format(fmt, lines, out_payload)
     return 0 if ok else 2

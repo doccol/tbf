@@ -830,5 +830,59 @@ def test_mcp_tbf_signoff_validation_and_confinement(tmp_path: Path) -> None:
         validate_args(spec, {"tb": "tb_dut", "stop_time": "10xyz"})
 
 
+def test_mcp_tbf_signoff_workspace_discover_and_affected_since(tmp_path: Path) -> None:
+    import sys
+    from tbf.cli import build_parser
+    from tbf.mcp_server import build_argv, confine_args, validate_args
+
+    spec = TOOLS["tbf_signoff"]["inputSchema"]
+    root_real = tmp_path.resolve()
+    parser = build_parser()
+
+    ws_args = validate_args(
+        spec,
+        {
+            "discover": True,
+            "affected_since": "HEAD~1",
+            "tag": ["smoke", "ci"],
+            "include_skipped": True,
+            "stages": "run,cdc",
+            "format": "llm",
+        },
+    )
+    confined = confine_args(spec, ws_args, root_real)
+    argv = build_argv("tbf_signoff", confined, root_real)
+    assert argv[:5] == [sys.executable, "-m", "tbf", "verify", "signoff"]
+    assert "--discover" in argv
+    assert "--affected-since" in argv and "HEAD~1" in argv
+    assert "--tag" in argv and "smoke" in argv and "ci" in argv
+    assert "--include-skipped" in argv
+    ns = parser.parse_args(argv[3:])
+    assert ns.discover is True
+    assert ns.affected_since == "HEAD~1"
+    assert ns.tags == ["smoke", "ci"]
+    assert ns.include_skipped is True
+    assert ns.tb is None
+
+    glob_args = validate_args(spec, {"tb": "tb_*", "discover": True, "format": "json"})
+    glob_argv = build_argv("tbf_signoff", confine_args(spec, glob_args, root_real), root_real)
+    ns_glob = parser.parse_args(glob_argv[3:])
+    assert ns_glob.tb == "tb_*"
+    assert ns_glob.discover is True
+
+    with pytest.raises(ArgError):
+        build_argv("tbf_signoff", validate_args(spec, {"stages": "run"}), root_real)
+
+    with pytest.raises(ArgError):
+        validate_args(spec, {"discover": True, "affected_since": "--evil"})
+
+    with pytest.raises(ArgError):
+        validate_args(spec, {"discover": True, "tag": ["-bad"]})
+
+    with pytest.raises(ArgError):
+        validate_args(spec, {"tb": "--evil", "discover": True})
+
+
+
 
 

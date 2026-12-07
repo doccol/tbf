@@ -135,7 +135,14 @@ def run_workspace_discover(args: argparse.Namespace) -> int:
 
     if not benches:
         tag_note = f" with tags {sorted(req_tags)}" if req_tags else ""
-        print(f"tbf: no testbenches matched {pattern!r}{tag_note}", file=sys.stderr)
+        msg = f"tbf: no testbenches matched {pattern!r}{tag_note}"
+        if "*" not in pattern and "?" not in pattern:
+            from ..ux import suggest_testbenches
+
+            sugg = suggest_testbenches(pattern, start_cwd=start_cwd)
+            if sugg:
+                msg += f" (did you mean: {', '.join(sugg)}?)"
+        print(msg, file=sys.stderr)
         return 2
 
     include_skipped = bool(getattr(args, "include_skipped", False))

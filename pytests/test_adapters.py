@@ -133,9 +133,9 @@ def _nvc() -> str:
     path = shutil.which("nvc")
     if path:
         return path
-    fallback = str(Path.home() / ".local" / "bin" / "nvc")
-    if Path(fallback).is_file():
-        return fallback
+    fallback = Path.home() / ".local" / "bin" / "nvc"
+    if fallback.is_file():
+        return str(fallback)
     return "nvc"
 
 

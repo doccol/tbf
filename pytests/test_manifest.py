@@ -116,7 +116,7 @@ def test_public_exports():
 def test_pyproject_exposes_tbf_script_and_packages():
     data = tomllib.loads(_PYPROJECT.read_text(encoding="utf-8"))
     scripts = data["project"]["scripts"]
-    assert scripts["tbf"] == "tbf.cli:main"
+    assert scripts["tbf"] == "tbf._entry:main"
     assert scripts["tbf-flow"] == "tbf_flow.cli:main"
     assert scripts["tbf-mcp"] == "tbf.mcp_server:main"
     include = data["tool"]["setuptools"]["packages"]["find"]["include"]

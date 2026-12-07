@@ -15,7 +15,7 @@ __all__ = [
     "whatif",
 ]
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 _EXPORTS = {
     "run": ("tbf.cli", "run"),

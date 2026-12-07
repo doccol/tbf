@@ -118,8 +118,22 @@ def cmd_cdc(args) -> int:
     if not isinstance(res.payload, dict):
         return _emit_err("cdc", res, args, workdir, top=top, src=src)
 
+    from tbf.rtl_loc import compact_path, locate_signal, read_source_line
+
+    base_cwd = getattr(args, "_start_cwd", None)
     payload = dict(res.payload)
-    findings = payload.get("findings") if isinstance(payload.get("findings"), list) else []
+    raw_findings = payload.get("findings") if isinstance(payload.get("findings"), list) else []
+    findings: list[Any] = []
+    for raw_item in raw_findings:
+        if isinstance(raw_item, dict):
+            item = dict(raw_item)
+            if item.get("file") and item.get("line") and not item.get("snippet"):
+                snip = read_source_line(item["file"], item["line"])
+                if snip:
+                    item["snippet"] = snip
+            findings.append(item)
+        else:
+            findings.append(raw_item)
     findings_total = int(payload.get("findings_total") if payload.get("findings_total") is not None else len(findings))
     crossings_total = int(payload.get("crossings_total") or 0)
     waived = int(payload.get("waived") or 0)
@@ -129,23 +143,40 @@ def cmd_cdc(args) -> int:
 
     _write_json_artifact(workdir, "tbf_cdc.json", payload)
 
-    lines = [
-        f"tbf: cdc {status} top={top} domains={len(domains)} crossings={crossings_total} findings={findings_total} waived={waived}"
-    ]
-    for item in findings[:8]:
-        if isinstance(item, dict):
-            loc = ""
-            if item.get("file") and item.get("line"):
-                p_f = Path(str(item["file"]))
-                try:
-                    disp_f = p_f.resolve().relative_to(Path.cwd().resolve()).as_posix()
-                except (OSError, ValueError):
-                    disp_f = p_f.name if not p_f.parent.name else f"{p_f.parent.name}/{p_f.name}"
-                loc = f"{disp_f}:{item['line']} "
-            lines.append(
-                f"  [{item.get('severity', '?')}] {loc}{item.get('class', 'cdc')} "
-                f"{item.get('src', '?')} -> {item.get('dst', '?')}: {item.get('detail', '')}"
-            )
+    fmt = (getattr(args, "format", "human") or "human").lower()
+    if fmt == "llm":
+        lines = [
+            f"CDC {status} top={top} domains={len(domains)} crossings={crossings_total} findings={findings_total} waived={waived}"
+        ]
+        prim_snip: str | None = None
+        for item in findings[:5]:
+            if isinstance(item, dict):
+                disp_f = compact_path(item.get("file"), base_cwd)
+                loc = f"{disp_f}:{item['line']} " if (disp_f and item.get("line")) else ""
+                lines.append(
+                    f"- [{item.get('severity', '?')}] {loc}{item.get('class', 'cdc')} "
+                    f"{item.get('src', '?')} -> {item.get('dst', '?')}: {str(item.get('detail', ''))[:100]}"
+                )
+                if prim_snip is None and item.get("snippet"):
+                    prim_snip = str(item["snippet"])
+        if prim_snip:
+            lines.append(f"src: {prim_snip}")
+        if not clean:
+            lines.append(f"next: add 2-FF synchronizer or --waive / --related-clocks; inspect {workdir / 'tbf_cdc.json'}")
+        lines.append(f"artifact: {workdir / 'tbf_cdc.json'}")
+        lines = lines[:12]
+    else:
+        lines = [
+            f"tbf: cdc {status} top={top} domains={len(domains)} crossings={crossings_total} findings={findings_total} waived={waived}"
+        ]
+        for item in findings[:8]:
+            if isinstance(item, dict):
+                disp_f = compact_path(item.get("file"), base_cwd)
+                loc = f"{disp_f}:{item['line']} " if (disp_f and item.get("line")) else ""
+                lines.append(
+                    f"  [{item.get('severity', '?')}] {loc}{item.get('class', 'cdc')} "
+                    f"{item.get('src', '?')} -> {item.get('dst', '?')}: {item.get('detail', '')}"
+                )
 
     out_payload = {
         "status": status,
@@ -159,13 +190,14 @@ def cmd_cdc(args) -> int:
         "findings": findings,
         "forkline": payload,
     }
-    emit_format(getattr(args, "format", "human"), lines, out_payload)
+    emit_format(fmt, lines, out_payload)
     return 0 if clean else 1
 
 
 def cmd_chaos(args) -> int:
     """CLI entry for ``tbf verify chaos``."""
     from tbf.forkline_native import run_forkline_chaos
+    from tbf.rtl_loc import compact_path, locate_signal, read_source_line
 
     bad = _check_forkline_only(args, "chaos")
     if bad is not None:
@@ -179,13 +211,14 @@ def cmd_chaos(args) -> int:
     workdir = _resolve_workdir(args, "chaos", tb)
     src, generics = _src_and_generics(args)
     qual = [str(q).strip() for q in (getattr(args, "qual", None) or []) if str(q).strip()]
+    base_cwd = getattr(args, "_start_cwd", None)
 
     try:
         res = run_forkline_chaos(
             tb,
             workdir,
             src=src,
-            start_cwd=getattr(args, "_start_cwd", None),
+            start_cwd=base_cwd,
             scope=getattr(args, "scope", None),
             at=getattr(args, "at", None),
             stop=getattr(args, "stop_time", None),
@@ -204,8 +237,32 @@ def cmd_chaos(args) -> int:
     if not isinstance(res.payload, dict):
         return _emit_err("chaos", res, args, workdir, top=tb, src=src)
 
+    loc_srcs = list(src or []) or [
+        tok for tok in res.argv[1:] if not tok.startswith("-") and tok.lower().endswith((".vhd", ".vhdl")) and "forkline-tbf" not in tok
+    ]
+
     payload = dict(res.payload)
-    divergences = payload.get("divergences") if isinstance(payload.get("divergences"), list) else []
+    raw_divs = payload.get("divergences") if isinstance(payload.get("divergences"), list) else []
+    divergences: list[Any] = []
+    for raw_d in raw_divs:
+        if isinstance(raw_d, dict):
+            d = dict(raw_d)
+            if not (d.get("file") and d.get("line")):
+                culprit = (d.get("culprits") or [None])[0] or d.get("path")
+                if culprit and loc_srcs:
+                    hit = locate_signal(str(culprit), loc_srcs, base_cwd=base_cwd)
+                    if hit:
+                        d["file"] = hit["file"]
+                        d["line"] = hit["line"]
+                        d["snippet"] = hit["snippet"]
+            elif not d.get("snippet"):
+                snip = read_source_line(d["file"], d["line"])
+                if snip:
+                    d["snippet"] = snip
+            divergences.append(d)
+        else:
+            divergences.append(raw_d)
+
     div_count = int(
         payload.get("divergences_count") if payload.get("divergences_count") is not None else len(divergences)
     )
@@ -221,15 +278,47 @@ def cmd_chaos(args) -> int:
 
     _write_json_artifact(workdir, "tbf_chaos.json", payload)
 
-    lines = [
-        f"tbf: chaos {status} tb={tb} targets={targets_count} divergences={div_count} rdw_collisions={rdw_collisions}"
-    ]
-    for item in divergences[:8]:
-        if isinstance(item, dict):
+    fmt = (getattr(args, "format", "human") or "human").lower()
+    if fmt == "llm":
+        lines = [
+            f"CHAOS {status} tb={tb} targets={targets_count} divergences={div_count} rdw_collisions={rdw_collisions}"
+        ]
+        prim_snip: str | None = None
+        first_culp = ""
+        for item in divergences[:4]:
+            if isinstance(item, dict):
+                disp_f = compact_path(item.get("file"), base_cwd)
+                loc = f"{disp_f}:{item['line']} " if (disp_f and item.get("line")) else ""
+                culps = item.get("culprits") or []
+                culp_s = f" culprit={culps[0]}" if culps else ""
+                if not first_culp and culps:
+                    first_culp = str(culps[0])
+                lines.append(
+                    f"- {loc}{item.get('path', '?')} @{item.get('first_time_ns', '?')}ns "
+                    f"({item.get('val_a', '?')} vs {item.get('val_b', '?')}){culp_s}"
+                )
+                if prim_snip is None and item.get("snippet"):
+                    prim_snip = str(item["snippet"])
+        if prim_snip:
+            lines.append(f"src: {prim_snip}")
+        if not clean:
             lines.append(
-                f"  divergence {item.get('path', '?')} pair={item.get('pair', '?')} "
-                f"@{item.get('first_time_ns', '?')}ns ({item.get('val_a', '?')} vs {item.get('val_b', '?')})"
+                f"next: initialize/reset {first_culp or 'divergent register'} or inspect {workdir / 'tbf_chaos.json'}"
             )
+        lines.append(f"artifact: {workdir / 'tbf_chaos.json'}")
+        lines = lines[:12]
+    else:
+        lines = [
+            f"tbf: chaos {status} tb={tb} targets={targets_count} divergences={div_count} rdw_collisions={rdw_collisions}"
+        ]
+        for item in divergences[:8]:
+            if isinstance(item, dict):
+                disp_f = compact_path(item.get("file"), base_cwd)
+                loc = f" {disp_f}:{item['line']}" if (disp_f and item.get("line")) else ""
+                lines.append(
+                    f"  divergence {item.get('path', '?')}{loc} pair={item.get('pair', '?')} "
+                    f"@{item.get('first_time_ns', '?')}ns ({item.get('val_a', '?')} vs {item.get('val_b', '?')})"
+                )
 
     out_payload = {
         "status": status,
@@ -242,7 +331,7 @@ def cmd_chaos(args) -> int:
         "divergences": divergences,
         "forkline": payload,
     }
-    emit_format(getattr(args, "format", "human"), lines, out_payload)
+    emit_format(fmt, lines, out_payload)
     return 0 if clean else 1
 
 
@@ -342,26 +431,64 @@ def cmd_forkline_fault(args) -> int:
         _write_json_artifact(workdir, "tbf_mutate.json", payload)
 
         from tbf.campaign import write_report
+        from tbf.rtl_loc import compact_path, read_source_line
+
+        base_cwd = getattr(args, "_start_cwd", None)
+        loc_srcs = list(src or []) or [
+            tok for tok in res.argv[1:] if not tok.startswith("-") and tok.lower().endswith((".vhd", ".vhdl")) and "forkline-tbf" not in tok
+        ]
+        fallback_dut_file: str | None = None
+        if dut_raw and Path(str(dut_raw)).is_file():
+            fallback_dut_file = str(Path(str(dut_raw)).resolve())
+        elif loc_srcs:
+            non_tb = [s for s in loc_srcs if not Path(s).stem.lower().startswith("tb_") and not Path(s).stem.lower().endswith("_tb")]
+            fallback_dut_file = non_tb[0] if non_tb else loc_srcs[0]
+
+        def _resolve_mutant_file(raw_f: object) -> str:
+            if raw_f:
+                cand = Path(str(raw_f))
+                if cand.is_file():
+                    return str(cand.resolve())
+                if base_cwd and (Path(base_cwd) / cand).is_file():
+                    return str((Path(base_cwd) / cand).resolve())
+                for s in loc_srcs:
+                    if Path(s).name == cand.name:
+                        return str(Path(s).resolve())
+            return fallback_dut_file or (str(raw_f) if raw_f else "")
 
         raw_survivors = payload.get("survivors")
-        if not isinstance(raw_survivors, list) and isinstance(payload.get("mutants"), list):
-            raw_survivors = [
-                m
-                for m in payload["mutants"]
-                if isinstance(m, dict) and m.get("status") in ("survived", "survived_distinguishable")
-            ]
+        if not isinstance(raw_survivors, list):
+            cand_rows = payload.get("results") if isinstance(payload.get("results"), list) else payload.get("mutants")
+            if isinstance(cand_rows, list):
+                raw_survivors = [
+                    m
+                    for m in cand_rows
+                    if isinstance(m, dict)
+                    and str(m.get("status") or "").lower() in ("survived", "survived_distinguishable")
+                ]
         survivor_rows = []
         for row in raw_survivors or []:
             if isinstance(row, dict):
-                survivor_rows.append(
-                    {
-                        "line": row.get("line", ""),
-                        "op": row.get("op") or row.get("operator") or "",
-                        "orig": row.get("orig") or row.get("original") or "",
-                        "repl": row.get("repl") or row.get("mutated") or "",
-                        "class": str(row.get("class") or "unchecked"),
-                    }
-                )
+                rfile = _resolve_mutant_file(row.get("file"))
+                rline = row.get("line", "")
+                orig_txt = str(row.get("orig") or row.get("original_line") or row.get("original") or "")
+                repl_txt = str(row.get("repl") or row.get("mutated_line") or row.get("mutated") or "")
+                rstat = str(row.get("status") or row.get("class") or "survived")
+                snip = read_source_line(rfile, rline) if (rfile and rline) else None
+                if not snip and rline and orig_txt.strip():
+                    snip = f"{rline} | {orig_txt.strip()}"[:120]
+                entry = {
+                    "file": rfile,
+                    "line": rline,
+                    "op": row.get("op") or row.get("operator") or "",
+                    "orig": orig_txt,
+                    "repl": repl_txt,
+                    "class": str(row.get("class") or ("unchecked" if rstat != "survived_distinguishable" else "distinguishable")),
+                    "status": rstat,
+                }
+                if snip:
+                    entry["snippet"] = snip
+                survivor_rows.append(entry)
         report = {
             "dut": str(dut_raw or dut_entity or tb),
             "tbs": [tb],
@@ -388,10 +515,33 @@ def cmd_forkline_fault(args) -> int:
         }
         cjson_path, chtml_path = write_report(report, workdir)
 
-        lines = [
-            f"tbf: fault campaign {status} tb={tb} sim=forkline killed={killed}/{total} "
-            f"survived={survived} equivalent={equivalent_proved} score={score}%"
-        ]
+        fmt = (getattr(args, "format", "human") or "human").lower()
+        if fmt == "llm":
+            lines = [
+                f"ADEQUACY {status} tb={tb} sim=forkline score={score}% killed={killed}/{total} "
+                f"survived={survived} equiv={equivalent_proved}"
+            ]
+            prim_snip: str | None = None
+            for srow in survivor_rows[:3]:
+                disp_f = compact_path(srow.get("file"), base_cwd)
+                loc = f"{disp_f}:{srow['line']} " if (disp_f and srow.get("line")) else ""
+                orig_s = str(srow.get("orig") or "").strip()[:50]
+                repl_s = str(srow.get("repl") or "").strip()[:50]
+                diff_s = f"{orig_s} -> {repl_s}" if (orig_s or repl_s) else str(srow.get("status") or "survived")
+                lines.append(f"- {loc}[{srow.get('op') or '?'}] {diff_s}")
+                if prim_snip is None and srow.get("snippet"):
+                    prim_snip = str(srow["snippet"])
+            if prim_snip:
+                lines.append(f"src: {prim_snip}")
+            if not passed:
+                lines.append(f"next: add assertions/stimulus killing surviving mutant(s); inspect {cjson_path}")
+            lines.append(f"artifact: {cjson_path}")
+            lines = lines[:12]
+        else:
+            lines = [
+                f"tbf: fault campaign {status} tb={tb} sim=forkline killed={killed}/{total} "
+                f"survived={survived} equivalent={equivalent_proved} score={score}%"
+            ]
         out_payload = {
             "status": status,
             "mode": "forkline_mutate",
@@ -404,11 +554,12 @@ def cmd_forkline_fault(args) -> int:
             "survived_distinguishable": survived_dist,
             "equivalent_proved": equivalent_proved,
             "mutation_score_pct": score,
+            "survivors": survivor_rows[:20],
             "campaign_json": str(cjson_path),
             "campaign_html": str(chtml_path),
             "forkline": payload,
         }
-        emit_format(getattr(args, "format", "human"), lines, out_payload)
+        emit_format(fmt, lines, out_payload)
         return 0 if passed else 1
 
     include = getattr(args, "include", None) or getattr(args, "signal", None)
@@ -455,10 +606,20 @@ def cmd_forkline_fault(args) -> int:
 
     _write_json_artifact(workdir, "tbf_fault.json", payload)
 
-    lines = [
-        f"tbf: fault {status} tb={tb} sim=forkline model={payload.get('model', model)} "
-        f"detected={detected}/{total_faults} undetected={undetected} cov={cov_pct}%"
-    ]
+    fmt = (getattr(args, "format", "human") or "human").lower()
+    if fmt == "llm":
+        lines = [
+            f"FAULT {status} tb={tb} sim=forkline model={payload.get('model', model)} "
+            f"detected={detected}/{total_faults} undetected={undetected} cov={cov_pct}%"
+        ]
+        if not passed:
+            lines.append(f"next: inspect undetected faults in {workdir / 'tbf_fault.json'}")
+        lines.append(f"artifact: {workdir / 'tbf_fault.json'}")
+    else:
+        lines = [
+            f"tbf: fault {status} tb={tb} sim=forkline model={payload.get('model', model)} "
+            f"detected={detected}/{total_faults} undetected={undetected} cov={cov_pct}%"
+        ]
     out_payload = {
         "status": status,
         "mode": "forkline_fault",
@@ -472,7 +633,7 @@ def cmd_forkline_fault(args) -> int:
         "coverage_pct": cov_pct,
         "forkline": payload,
     }
-    emit_format(getattr(args, "format", "human"), lines, out_payload)
+    emit_format(fmt, lines, out_payload)
     return 0 if passed else 1
 
 
@@ -583,16 +744,44 @@ def cmd_forkline_fuzz(args) -> int:
     fmt = (getattr(args, "format", "human") or "human").lower()
     repro_tb = (oracle_info or {}).get("repro_tb") or payload.get("repro_tb") or payload.get("emitted_tb") or emit_tb
     if fmt == "llm":
+        from tbf.rtl_loc import compact_path, read_source_line
+
+        base_cwd = getattr(args, "_start_cwd", None)
+        loc_srcs = list(src or []) or [
+            tok
+            for tok in res.argv[1:]
+            if not tok.startswith("-") and tok.lower().endswith((".vhd", ".vhdl")) and "forkline-tbf" not in tok
+        ]
+
+        def _resolve_fuzz_file(raw_f: object) -> str | None:
+            if not raw_f:
+                return None
+            cand = Path(str(raw_f))
+            if cand.is_file():
+                return str(cand.resolve())
+            if base_cwd and (Path(base_cwd) / cand).is_file():
+                return str((Path(base_cwd) / cand).resolve())
+            for s in [*loc_srcs, *([str(repro_tb)] if repro_tb else [])]:
+                sp = Path(s)
+                if sp.name == cand.name and sp.is_file():
+                    return str(sp.resolve())
+            return str(cand)
+
         lines = [
             f"FUZZ {status} top={top} sim=forkline iters={payload.get('iterations', 0)} "
             f"stmt={stmt_hit}/{stmt_total} br={br_hit}/{br_total} findings={findings_count}"
         ]
+        prim_snip: str | None = None
         for item in findings[:3]:
             if isinstance(item, dict):
                 kind = item.get("kind") or item.get("severity") or "finding"
                 cyc = item.get("cycle")
                 cyc_s = f" @{cyc}" if cyc is not None else ""
-                loc = f"{item['file']}:{item['line']} " if (item.get("file") and item.get("line")) else ""
+                rf = _resolve_fuzz_file(item.get("file"))
+                disp_f = compact_path(rf or item.get("file"), base_cwd) if item.get("file") else ""
+                loc = f"{disp_f}:{item['line']} " if (disp_f and item.get("line")) else ""
+                if prim_snip is None and rf and item.get("line") is not None:
+                    prim_snip = read_source_line(rf, item.get("line"))
                 msg = item.get("message") or item.get("detail") or item.get("property") or json.dumps(item)
                 lines.append(f"- {kind}{cyc_s}: {loc}{' '.join(str(msg).split())[:150]}")
             elif item is not None:
@@ -605,17 +794,26 @@ def cmd_forkline_fuzz(args) -> int:
                 re.IGNORECASE,
             )
             if m_loc:
-                loc_hit = f" loc={Path(m_loc.group(1).split(':', 1)[0]).name}:{':'.join(m_loc.group(1).split(':')[1:])}"
+                parts = m_loc.group(1).split(":")
+                raw_of, oline = parts[0], parts[1]
+                loc_hit = f" loc={Path(raw_of).name}:{':'.join(parts[1:])}"
+                if prim_snip is None:
+                    prim_snip = read_source_line(_resolve_fuzz_file(raw_of), oline)
             lines.append(
                 f"oracle: {oracle_info['sim']} confirmed={oracle_info['confirmed']} "
                 f"rc={oracle_info['returncode']} entity={oracle_info['entity']}{loc_hit}"
             )
+        if prim_snip:
+            lines.append(f"src: {prim_snip}")
         if repro_tb:
             lines.append(f"repro_tb: {repro_tb}")
         if not clean:
             lines.append(f"next: inspect {workdir / 'tbf_fuzz.json'} or replay {repro_tb or top}")
-        lines.append(f"artifact: {workdir / 'tbf_fuzz.json'}")
-        lines = lines[:12]
+        footer = f"artifact: {workdir / 'tbf_fuzz.json'}"
+        if len(lines) >= 12:
+            lines = [*lines[:11], footer]
+        else:
+            lines.append(footer)
     else:
         lines = [
             f"tbf: fuzz {status} top={top} sim=forkline iters={payload.get('iterations', 0)} "

@@ -518,10 +518,15 @@ TOOLS: dict[str, dict] = {
         ),
     },
     "tbf_signoff": {
-        "description": "Composite sequential verification sign-off (run+triage -> xsim -> cdc -> chaos -> adequacy -> formal -> [fuzz]).",
+        "description": "Composite sequential verification sign-off (run+triage -> xsim -> cdc -> chaos -> adequacy -> formal -> [fuzz]) or workspace batch discover.",
         "inputSchema": _obj(
             {
-                "tb": _TB,
+                "tb": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "pattern": r"^[A-Za-z0-9_.*?/][A-Za-z0-9_.*?/-]*$",
+                    "description": "testbench entity, relative path, or glob pattern (with discover=true)",
+                },
                 "dut": {**_PATH, "description": "DUT VHDL inside --root for adequacy/formal"},
                 "dut_top": {"type": "string", "pattern": IDENT, "maxLength": 128, "description": "DUT entity name"},
                 "src": _SRC,
@@ -568,10 +573,24 @@ TOOLS: dict[str, dict] = {
                 "fail_fast": {"type": "boolean", "description": "stop downstream stages if run fails"},
                 "require_multi_sim": {"type": "boolean", "description": "require >=2 simulators"},
                 "strict_stages": {"type": "boolean", "description": "error instead of skipping missing tool stages"},
+                "discover": {"type": "boolean", "description": "discover and sign off workspace benches matching tb"},
+                "affected_since": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "pattern": r"^[A-Za-z0-9_./^~@{}][A-Za-z0-9_./^~@{}-]*$",
+                    "description": "skip benches whose VHDL closure is unchanged since git ref",
+                },
+                "tag": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": {"type": "string", "maxLength": 64, "pattern": r"^[A-Za-z0-9_.][A-Za-z0-9_.-]*$"},
+                    "description": "filter workspace benches by .tbf.yaml tag",
+                },
+                "include_skipped": {"type": "boolean", "description": "include skip: true benches when discovering"},
                 "format": {"type": "string", "enum": ["llm", "json"], "description": "output format (default: llm)"},
                 "workdir": _PATH_NEW,
             },
-            ("tb",),
+            (),
         ),
     },
 }
@@ -752,7 +771,15 @@ def build_argv(name: str, args: dict, root_real: Path) -> list[str]:
         argv.extend(["--format", "json"])
         return argv
 
-    workdir_leaf = args.get("tb") or (f"{args.get('ref')}_{args.get('impl')}" if args.get("ref") and args.get("impl") else None)
+    if name == "tbf_signoff" and not args.get("tb") and not args.get("discover"):
+        raise ArgError("tbf_signoff requires 'tb' or discover=true")
+    raw_tb = args.get("tb")
+    ws_leaf = (
+        "workspace"
+        if (name == "tbf_signoff" and args.get("discover") and (not raw_tb or any(c in str(raw_tb) for c in "*?/")))
+        else raw_tb
+    )
+    workdir_leaf = ws_leaf or (f"{args.get('ref')}_{args.get('impl')}" if args.get("ref") and args.get("impl") else None)
     workdir = args.get("workdir") or default_workdir(root_real, name, workdir_leaf)
     # A caller-supplied workdir is already confined to the root. Defaults sit
     # under <root>/build/mcp. Either location is accepted.
@@ -961,7 +988,10 @@ def build_argv(name: str, args: dict, root_real: Path) -> list[str]:
         argv.extend(["--format", "json"])
         return argv
     if name == "tbf_signoff":
-        argv = base + ["verify", "signoff", tb, "--workdir", workdir]
+        argv = base + ["verify", "signoff"]
+        if tb:
+            argv.append(tb)
+        argv.extend(["--workdir", workdir])
         _extend_flags(argv, args)
         if args.get("dut_top"):
             argv.extend(["--dut-top", str(args["dut_top"])])
@@ -999,6 +1029,14 @@ def build_argv(name: str, args: dict, root_real: Path) -> list[str]:
             argv.append("--require-multi-sim")
         if args.get("strict_stages"):
             argv.append("--strict-stages")
+        if args.get("discover"):
+            argv.append("--discover")
+        if args.get("affected_since"):
+            argv.extend(["--affected-since", str(args["affected_since"])])
+        for tag in args.get("tag") or []:
+            argv.extend(["--tag", str(tag)])
+        if args.get("include_skipped"):
+            argv.append("--include-skipped")
         argv.extend(["--format", str(args.get("format") or "llm")])
         return argv
     raise ArgError(f"unknown tool {name!r}")

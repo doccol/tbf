@@ -45,7 +45,7 @@ if [[ -z "${NVC:-}" ]]; then
     NVC=nvc
   fi
 fi
-FORK_NVC="${FORK_NVC:-${TBF_FORK_NVC:-}}"
+FORK_NVC="${FORK_NVC:-${TBF_FORK_NVC:-${TBF_FORK_ABI_NVC:-}}}"
 if [[ -z "${FORKLINE:-}" ]]; then
   if command -v forkline >/dev/null 2>&1; then
     FORKLINE=$(command -v forkline)
@@ -271,11 +271,7 @@ analyze() {
 SIM_HOME="${HOME:-/tmp}"
 NVC_BIN="$NVC"
 if [[ "$SIM" == fork ]]; then
-  if [[ -z "$FORK_NVC" || ! -x "$FORK_NVC" ]]; then
-    echo "tbf: fork NVC not configured (set FORK_NVC or TBF_FORK_NVC)" >&2
-    exit 2
-  fi
-  SIM_HOME="${TMPDIR:-/tmp}/tbfw-home"
+  SIM_HOME=/tmp/tbfw-home
   mkdir -p "$SIM_HOME"
   NVC_BIN="$FORK_NVC"
 fi

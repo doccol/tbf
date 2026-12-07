@@ -28,18 +28,18 @@ Questa Starter allows one vsim session, so tbf serialises Questa (`-j1` for
 
 ## Commands
 
-`tbf --help` lists the commands below. `tbf --version` prints the installed version. New features are options of these commands, not new top-level commands. `tbf --help` also lists a few old names (`sims`, `cache`, `new`, `riggen`, `meta`, `shrink`, `fuzz`, `fault`, `mutate`) that still work and print a deprecation note, plus the non-deprecated shortcuts `whatif`, `rewind` and `formal` for the matching `tbf verify` sub-commands.
+`tbf` without arguments prints a project-aware quickstart guide with recommended commands (bare `tbf verify`, `tbf gen`, `tbf env`, `tbf configs`, and `tbf cosim` likewise print tailored group guides). `tbf --help` lists all commands cleanly (grouping deprecated aliases into a footer), and typo errors suggest close commands, flags, or testbenches (`Did you mean: ...`). `tbf env completion [bash|zsh|fish|powershell] [--install]` installs fast schema-cached `<Tab>` completion (including `tb::subtest`, `-g <GENERIC>=`, and YAML `profiles:` names; on Windows it auto-detects PowerShell 5.1 vs 7 and OneDrive Documents, overridable via `TBF_PWSH_PROFILE`). Old names (`sims`, `cache`, `new`, `riggen`, `meta`, `shrink`, `fuzz`, `fault`, `mutate`) remain supported with a deprecation note, plus the non-deprecated shortcuts `signoff`, `whatif`, `rewind`, and `formal` for the matching `tbf verify` sub-commands.
 
 | Command | Purpose |
 |---|---|
-| `run` | compile and run one bench, discovered workspace pattern, or zero-arg workspace auto-run (elab cache, `--legacy` Tier-0 plain VHDL, `.tbf.yaml` auto-DAG, `--watch` DAG rerun, `--triage` probe localization, `-k` / `--isolate-tests`, `--memo`, `--netlist`, `--cover`, `--affected-since`, `--format card` / `--format llm`, `--suite run_all`) |
+| `run` | compile and run one bench, discovered workspace pattern, or zero-arg workspace auto-run (elab cache, `--legacy` Tier-0 plain VHDL, `.tbf.yaml` auto-DAG, `--watch` DAG rerun, `--triage` probe localization, `-k` / `--isolate-tests`, `--memo`, `--netlist`, `--cover`, `--affected-since`, `--format card` (`try next:` on FAIL/compile ERROR) / `--format llm`, `--suite run_all`) |
 | `flow` | system flows through the Python flow engine (`rig.signals`, `watch`, `assign`), YAML `params:` tables, timing cards/HTML reports, board HIL, signature lockstep |
 | `daemon` | warm simulator session |
 | `gen` | generate a bench (`gen tb`), `shadow`, `rig`, `regs`, `psl`, `signals`, `.tbf.yaml` (`init`) |
-| `verify` | `fuzz`, `shrink`, `fault` (incl. `--campaign` mutation scoring), `metamorphic`, `whatif`, `rewind`, `formal`, `bisect`, `xsim`, `gate` (`--repeat` flake + cross-sim gate), `probe` (optional probe-tool zero-touch triage) |
+| `verify` | `signoff` (also top-level `tbf signoff`, with stage-aware `try next:` hints on FAIL/ERROR), `fuzz`, `shrink`, `fault` (incl. `--campaign` mutation scoring), `metamorphic`, `whatif`, `rewind`, `formal`, `bisect`, `xsim`, `gate` (`--repeat` flake + cross-sim gate), `probe`, `cdc`, `chaos`, `slice`, `diff`, `fix`, `mine`, `hw-replay`, `eq`, `close` |
 | `configs` | YAML profiles, sweeps, pairwise |
 | `cosim` | Python co-simulation channel |
-| `env` | `sims`, `cache`, `sources`, `doctor` |
+| `env` | `sims`, `cache`, `sources`, `doctor`, `completion` (`--install` for bash/zsh/fish/powershell `<Tab>` completion) |
 
 **VUnit Compatibility & Bus BFMs**: `tbf` passes **77/82** real pure-VUnit benches in `fpga-library` unmodified on NVC (**82/82** with `.tbf.yaml` per-bench config; [CONFORMANCE.md](CONFORMANCE.md#fpga-library-vunit-conformance-report)). `adapters/vunit_compat/` provides `vunit_context`, `data_types_context`, `vunit_vc_context` (`run_pkg`, `check_pkg`, `logging_pkg`, `queue_pkg`, `integer_array_pkg`, `memory_pkg`, `com_pkg`, plus entity VCs `axi_stream_master`/`slave`, `axi_lite_master`, `wishbone_master`). Native VHDL BFMs include [src/tbf_axi4_slave_pkg.vhd](../../src/tbf_axi4_slave_pkg.vhd) with INCR/FIXED/WRAP bursts, narrow/unaligned `awsize`/`arsize` lanes, and out-of-order read responses (`ooo_mode`).
 
@@ -119,6 +119,8 @@ tbf configs show profiles.yaml fast_sim
 `tbf verify bisect <tb> --sim SIM --good A [--bad B]` finds the first commit on the first-parent path where the bench goes from PASS to FAIL, then runs `shrink.ddmin` over that commit's hunks and writes the 1-minimal failing hunk set as `minimal.patch` plus `report.json` under `build/bisect/<tb>-<sim>/`. `--src REL` (repeatable) runs this tbf as a fixed harness on files taken from each commit; without it each commit's own `tbf run` is used. A comma list in `--sim` bisects per simulator and reports cross-sim agreement. Probes use one disposable worktree that is moved aside, never deleted. No alias: it is only a `verify` sub-command. See [VERIFY.md](../guides/VERIFY.md#tbf-verify-bisect).
 
 `tbf verify metamorphic <tb> --law LAW` compares a baseline universe to perturbed ones (dirty-reset, clock-skew, backpressure, generic-sweep, cross-sim, rtl-vs-synth) with no golden model. See [VERIFY.md](../guides/VERIFY.md#tbf-n1-oracle-free-metamorphic-testing).
+
+`tbf verify signoff [tb] [--dut FILE] [--stages ...] [--discover] [--affected-since REF] [--tag TAG] [--include-skipped] --format human|llm|json` runs composite sequential verification (`run`+triage -> `xsim` -> `cdc` -> `chaos` -> `adequacy` -> `formal` -> `[fuzz]`). Inside a `.tbf.yaml` workspace (with optional top-level or per-bench `signoff:`, `dut:`, `dut_top:`), `<tb>` runs zero-flag using automatic VHDL DAG resolution and unique-DUT inference (CLI flags override `.tbf.yaml`). `--discover [PATTERN]` (or globs / `--affected-since` without `<tb>`) runs batch sign-off across discovered benches into `<workdir>/tbf_signoff_workspace.json`. All Forkline verification commands and `signoff` emit compact `<=15`-line `--format llm` digests with RTL `file:line` and `src:` source localization.
 
 `tbf gen regs FILE.regs.yaml --out DIR` (alias: `tbf meta --outdir DIR`) writes `<name>_regs_pkg.vhd` and `<name>_regs.py` (addresses, field masks, and `LOCS` file:line attribution). See [docs/design/HAL.md](../design/HAL.md#tbf-l4-shrink-fuzz-and-the-rest-of-the-search-loop).
 
@@ -396,7 +398,7 @@ The server speaks newline-delimited JSON-RPC 2.0 on stdio (`initialize`, `tools/
 | `tbf_fix` | `tbf verify fix <top> [--psl] [--prove] --format json` (proposal-only) |
 | `tbf_formal` | `tbf verify formal --sim forkline --top ENT [--psl] [--prove] --format json` |
 | `tbf_eq` | `tbf verify eq --ref A --impl B [--prove] --format json` |
-| `tbf_signoff` | `tbf verify signoff <tb> [--dut PATH] [--stages ...] --format llm\|json` |
+| `tbf_signoff` | `tbf verify signoff [tb] [--dut PATH] [--stages ...] [--discover] [--affected-since REF] [--tag TAG] --format llm\|json` |
 
 `tbf_run` always passes `--format llm`. `tbf_metamorphic` may omit `tb` and `sim` when the law does not need them. All tools accept `forkline` where supported (`tbf_cover` supports `nvc`, `fork`, `forkline`; `tbf_cdc`, `tbf_chaos`, `tbf_slice`, `tbf_fix`, `tbf_formal`, `tbf_eq` target `forkline`; `tbf_signoff` orchestrates all installed simulators sequentially).
 

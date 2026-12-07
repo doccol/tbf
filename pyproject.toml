@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tbf-vhdl"
-version = "1.3.0"
+version = "1.4.0"
 description = "Zero-config VHDL-2008 verification framework with Python CLI and co-simulation"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -18,7 +18,7 @@ test = ["pytest>=7", "PyYAML>=6"]
 dev = ["pytest>=7", "PyYAML>=6", "numpy"]
 
 [project.scripts]
-tbf = "tbf.cli:main"
+tbf = "tbf._entry:main"
 tbf-flow = "tbf_flow.cli:main"
 tbf-mcp = "tbf.mcp_server:main"
 

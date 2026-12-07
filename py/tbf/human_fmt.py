@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -18,8 +19,8 @@ _HEX_PAIR_RE = re.compile(
     r"expected\s+0x([0-9a-fA-FxXuUzZ]+).*?got\s+0x([0-9a-fA-FxXuUzZ]+)",
     re.IGNORECASE,
 )
-_STACK_LOC_RE = re.compile(r"at\s+([^\s:]+\.vhdl?):(\d+)", re.IGNORECASE)
-_GHDL_LOC_RE = re.compile(r"^([^\s:]+\.vhdl?):(\d+):\d+:", re.MULTILINE | re.IGNORECASE)
+_STACK_LOC_RE = re.compile(r"at\s+((?:[A-Za-z]:)?[^\s:]+\.vhdl?):(\d+)", re.IGNORECASE)
+_GHDL_LOC_RE = re.compile(r"^((?:[A-Za-z]:)?[^\s:]+\.vhdl?):(\d+):\d+:", re.MULTILINE | re.IGNORECASE)
 
 _FRAMEWORK_MARKERS = (
     "/src/tbf_",
@@ -94,7 +95,32 @@ def _ansi(code: str, text: str, use_color: bool) -> str:
 def should_use_color() -> bool:
     if os.environ.get("NO_COLOR"):
         return False
-    return sys.stdout.isatty()
+    if os.environ.get("FORCE_COLOR"):
+        return True
+    if not sys.stdout.isatty():
+        return False
+    if os.name == "nt":
+        if os.environ.get("WT_SESSION") or os.environ.get("ANSICON") or os.environ.get("TERM_PROGRAM"):
+            return True
+        if os.environ.get("ConEmuANSI", "").strip().upper() == "ON":
+            return True
+        term = os.environ.get("TERM", "").strip().lower()
+        if term.startswith(("xterm", "vt", "screen", "tmux", "cygwin", "ansi")):
+            return True
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.GetStdHandle(-11)
+            mode = ctypes.c_uint32()
+            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                if mode.value & 0x0004:
+                    return True
+                return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
+        except (OSError, AttributeError, ValueError):
+            return False
+        return False
+    return True
 
 
 _CARET_ONLY_RE = re.compile(r"^\s*\|?\s*[\^~]+\s*$")
@@ -275,7 +301,14 @@ def format_card(
             block = format_compile_block(cd_raw, color=color)
             stage_label = str(cd_raw.get("stage") or "compile")
             hdr_meta = ", ".join([stage_label, *meta_parts])
-            return "\n".join([f"{tag}  {suite}  ({hdr_meta})", *block])
+            diag_text = " ".join(str(d.get("message") or "") for d in (cd_raw.get("diagnostics") or []) if isinstance(d, dict))
+            err_lines = [f"{tag}  {suite}  ({hdr_meta})", *block]
+            err_lines = _append_try_next(
+                err_lines,
+                _next_commands_for_error(suite, sim, f"{diag_text}\n{raw_log}", stage_label),
+                color,
+            )
+            return "\n".join(err_lines)
 
         log_src = raw_log or (str(err_msg) if err_msg else "")
         if log_src.strip():
@@ -288,8 +321,16 @@ def format_card(
                 )
             ):
                 block = format_compile_block(report, color=color)
-                hdr_meta = ", ".join([report.stage or "compile", *meta_parts])
-                return "\n".join([f"{tag}  {suite}  ({hdr_meta})", *block])
+                stage_label = report.stage or "compile"
+                hdr_meta = ", ".join([stage_label, *meta_parts])
+                diag_text = " ".join(str(d.message or "") for d in report.diagnostics)
+                err_lines = [f"{tag}  {suite}  ({hdr_meta})", *block]
+                err_lines = _append_try_next(
+                    err_lines,
+                    _next_commands_for_error(suite, sim, f"{diag_text}\n{log_src}", stage_label),
+                    color,
+                )
+                return "\n".join(err_lines)
 
         msg = _clean_error_msg(str(err_msg or sdata.get("status") or "compile/elaboration failed"), raw_log)
         out_lines = [f"{tag}  {suite}  ({meta})", f"  cause: {msg}"]
@@ -298,6 +339,11 @@ def format_card(
             out_lines.append(f"  {_ansi('33', 'hint ', color)}: {hint}")
         if compile_log:
             out_lines.append(f"  log  : {_display_path(compile_log)}")
+        out_lines = _append_try_next(
+            out_lines,
+            _next_commands_for_error(suite, sim, f"{msg}\n{raw_log}", "compile"),
+            color,
+        )
         return "\n".join(out_lines)
 
     checks = int(totals.get("checks", 0))
@@ -407,4 +453,102 @@ def format_card(
         lines.append("")
         lines.append(f"  wave : {wf}  (--gui to open)")
 
+    next_cmds = _next_commands_for_fail(suite, sim, sdata, str(test_name), what)
+    lines = _append_try_next(lines, next_cmds, color)
+
     return "\n".join(lines)
+
+
+def _forkline_available() -> bool:
+    return bool(os.environ.get("FORKLINE", "").strip() or shutil.which("forkline"))
+
+
+def _append_try_next(lines: list[str], cmds: list[str], color: bool) -> list[str]:
+    if not cmds:
+        return lines
+    out = list(lines)
+    out.append("")
+    out.append(f"  {_ansi('36', 'try next:', color)}")
+    for cmd_s in cmds:
+        out.append(f"    {cmd_s}")
+    return out
+
+
+def _next_commands_for_error(suite: str, sim: str, text: str, stage: str) -> list[str]:
+    name = str(suite or "").strip()
+    valid_tb = bool(name and name != "tb")
+    low = text.lower()
+    st_low = str(stage or "").lower()
+    cmds: list[str] = []
+
+    if st_low == "sim_crash":
+        if valid_tb:
+            if sim == "forkline":
+                cmds.append(f"tbf run {name} --sim nvc")
+            elif sim == "nvc":
+                cmds.append(f"tbf run {name} --sim ghdl")
+            elif sim:
+                cmds.append(f"tbf run {name} --sim nvc")
+        cmds.append("tbf env doctor")
+    elif any(
+        k in low
+        for k in (
+            "not found",
+            "cannot find library",
+            "not declared",
+            "unknown identifier",
+            "unrecognized library",
+            "missing unit",
+            "has no primary unit",
+            "no entity",
+        )
+    ):
+        if valid_tb:
+            cmds.append(f"tbf env sources {name}")
+        cmds.append("tbf gen init")
+    else:
+        if valid_tb:
+            cmds.append(f"tbf env sources {name}")
+            cmds.append(f"tbf run {name} --watch")
+        else:
+            cmds.append("tbf env doctor")
+
+    dedup: list[str] = []
+    for c in cmds:
+        if c not in dedup:
+            dedup.append(c)
+    return dedup[:2]
+
+
+def _next_commands_for_fail(
+    suite: str,
+    sim: str,
+    sdata: dict[str, Any],
+    test_name: str,
+    what: str,
+) -> list[str]:
+    name = str(suite or "").strip()
+    if not name or name == "tb":
+        return []
+    cmds: list[str] = []
+    tests = sdata.get("tests") or []
+    if isinstance(tests, list) and len(tests) > 1:
+        cmds.append(f"tbf run {name} --failed")
+    elif test_name and test_name != "legacy_run":
+        cmds.append(f"tbf run {name}::{test_name}")
+    probe_info = sdata.get("probe")
+    cf = sdata.get("counterfactual")
+    has_triage = isinstance(probe_info, dict) or (isinstance(cf, dict) and bool(cf.get("proven")))
+    has_fl = _forkline_available()
+    if not has_triage:
+        if has_fl:
+            cmds.append(f"tbf run {name} --sim forkline --triage")
+        else:
+            sim_part = f"--sim {sim} " if sim else ""
+            cmds.append(f"tbf run {name} {sim_part}--triage".strip())
+    if has_fl and len(cmds) < 3:
+        if "timeout" not in what.lower():
+            cmds.append(f"tbf verify fix {name}")
+        if len(cmds) < 3:
+            cmds.append(f"tbf signoff {name}")
+    return cmds[:3]

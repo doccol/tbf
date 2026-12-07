@@ -184,13 +184,13 @@ def _strip_quotes_for_scan(text: str) -> str:
 
 
 def _flow(text: str, number: int):
-    value, index = _flow_value(text, 0, number)
+    value, index = _flow_value(text, 0, number, stop_at_comma=False)
     if index != len(text):
         raise ValueError(f"trailing input at line {number}: {text[index:]!r}")
     return value
 
 
-def _flow_value(text: str, index: int, number: int):
+def _flow_value(text: str, index: int, number: int, *, stop_at_comma: bool = True):
     index = _skip(text, index)
     if index >= len(text):
         return None, index
@@ -211,7 +211,7 @@ def _flow_value(text: str, index: int, number: int):
             if depth == 0:
                 break
             depth -= 1
-        elif cur == "," and depth == 0:
+        elif cur == "," and depth == 0 and stop_at_comma:
             break
         end += 1
     return _scalar(text[index:end].strip(), number), end

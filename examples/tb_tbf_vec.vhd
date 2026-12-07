@@ -1,8 +1,9 @@
 --------------------------------------------------------------------------------
 -- tb_tbf_vec.vhd
 -- Self-check for tbf_vecmath_pkg and tbf_binio_pkg.
--- tbf run and run.sh inject g_DATA_DIR from the repo data/ directory.
--- The empty default is only used if a direct elaborate does not override it.
+-- run.sh and `tbf run` inject g_DATA_DIR as the absolute data directory.
+-- The generic defaults to an empty string; always let the runner set it,
+-- or pass -g g_DATA_DIR=... for a direct elaborate.
 -- g_OUT_FILE is relative to cwd (the build dir).
 -- g_FAIL = 1 bumps the expected fir[10] by one so the run stops on
 --   TBF FAIL tb_tbf_vec.golden ... fir[10]

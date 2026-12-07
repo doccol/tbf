@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -21,12 +22,15 @@ from typing import Any
 
 from tbf._common import emit_format, repo_root
 from tbf.forkline_native import find_smt_solver, parse_json_output
+from tbf.rtl_loc import compact_path as _compact_path
+from tbf.rtl_loc import locate_psl_assertions, locate_signal, read_source_line
 
 __all__ = [
     "DEFAULT_SIGNOFF_STAGES",
     "SIGNOFF_STAGES",
     "cmd_signoff",
     "run_signoff",
+    "run_workspace_signoff",
 ]
 
 SIGNOFF_STAGES = ("run", "xsim", "cdc", "chaos", "adequacy", "formal", "fuzz")
@@ -126,14 +130,136 @@ def _uses_non_work_libs(files: list[str]) -> bool:
     return False
 
 
-def _compact_path(raw: str | None) -> str:
-    if not raw:
-        return ""
-    p_f = Path(str(raw))
+_TB_INST_ENTITY_RE = re.compile(
+    r"\bentity\s+[A-Za-z_]\w*\.([A-Za-z_]\w*)\b(?!\s+is\b)",
+    re.IGNORECASE,
+)
+_TB_INST_COMP_RE = re.compile(
+    r"\b[A-Za-z_]\w*\s*:\s*(?:component\s+)?([A-Za-z_]\w*)\s+(?:generic|port)\s+map\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _infer_dut_from_tb(
+    tb_file: Path | None,
+    all_srcs: list[str],
+    tb_ent: str,
+) -> tuple[str | None, str | None]:
+    """Infer unique instantiated DUT `(file_path, entity_name)` from the testbench source."""
+    from tbf.workspace import entity_in_file, scan_unit_file
+
+    target_tb = tb_file if (tb_file and tb_file.is_file()) else None
+    if target_tb is None:
+        for s in all_srcs:
+            p = Path(s)
+            if p.is_file():
+                ent = entity_in_file(p)
+                if ent and ent.lower() == tb_ent.lower():
+                    target_tb = p
+                    break
+    if target_tb is None or not target_tb.is_file():
+        return None, None
     try:
-        return p_f.resolve().relative_to(Path.cwd().resolve()).as_posix()
-    except (OSError, ValueError):
-        return p_f.name if not p_f.parent.name else f"{p_f.parent.name}/{p_f.name}"
+        raw_tb = target_tb.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None, None
+    cleaned_tb = "\n".join(line.split("--", 1)[0] for line in raw_tb.splitlines())
+
+    inst_ents: list[str] = []
+    seen_inst: set[str] = set()
+    for rx in (_TB_INST_ENTITY_RE, _TB_INST_COMP_RE):
+        for m in rx.finditer(cleaned_tb):
+            nm = str(m.group(1) or "").strip().lower()
+            if (
+                not nm
+                or nm == tb_ent.lower()
+                or nm.startswith(("tbf_", "vunit_", "std_", "osvvm"))
+                or nm in seen_inst
+            ):
+                continue
+            seen_inst.add(nm)
+            inst_ents.append(nm)
+    if not inst_ents:
+        return None, None
+
+    ent_providers: dict[str, tuple[str, str]] = {}
+    ambiguous_ents: set[str] = set()
+    tb_res = str(target_tb.resolve())
+    for s in all_srcs:
+        p = Path(s)
+        if not p.is_file():
+            continue
+        sp = str(p.resolve())
+        if sp == tb_res:
+            continue
+        try:
+            uf = scan_unit_file(p)
+        except OSError:
+            continue
+        for u in uf.entities:
+            ul = u.lower()
+            if ul in ent_providers and ent_providers[ul][0] != sp:
+                ambiguous_ents.add(ul)
+            else:
+                ent_providers[ul] = (sp, u)
+
+    matched: list[tuple[str, str]] = []
+    seen_files: set[str] = set()
+    for nm in inst_ents:
+        if nm in ambiguous_ents:
+            continue
+        hit = ent_providers.get(nm)
+        if hit and hit[0] not in seen_files:
+            seen_files.add(hit[0])
+            matched.append(hit)
+    if len(matched) == 1:
+        return matched[0]
+    return None, None
+
+
+def _changed_abs_paths(ws_root: Path, affected_since: str) -> set[Path] | None:
+    """Resolve changed files relative to git top-level (or ``ws_root``). Returns ``None`` if uncertain."""
+    from tbf import memo as _memo
+
+    try:
+        rels = _memo.git_changed(ws_root, affected_since)
+    except Exception:
+        return None
+    bases: list[Path] = [ws_root.resolve()]
+    proc = subprocess.run(
+        ["git", "-C", str(ws_root), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        top_p = Path(proc.stdout.strip()).resolve()
+        if top_p not in bases:
+            bases.insert(0, top_p)
+    out: set[Path] = set()
+    for rel in rels:
+        for base in bases:
+            out.add((base / rel).resolve())
+    return out
+
+
+def _resolve_loc_file(
+    raw_f: object,
+    srcs: list[str],
+    cwd: Path,
+    fallback: str | None = None,
+) -> str | None:
+    if raw_f:
+        cand = Path(str(raw_f))
+        if cand.is_file():
+            return str(cand.resolve())
+        if (cwd / cand).is_file():
+            return str((cwd / cand).resolve())
+        for s in srcs:
+            sp = Path(s)
+            if sp.name == cand.name and sp.is_file():
+                return str(sp.resolve())
+        return str(cand)
+    return fallback
 
 
 def _extract_primary_diag(summaries: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -254,9 +380,10 @@ def _build_actionable_steps(
         detail = ""
         if divs and isinstance(divs[0], dict):
             d0 = divs[0]
+            loc = f"{_compact_path(d0.get('file'))}:{d0['line']} " if (d0.get("file") and d0.get("line")) else ""
             culps = d0.get("culprits") or []
             culp = f" culprit={culps[0]}" if culps else ""
-            detail = f" (first: {d0.get('path', '?')} @{d0.get('first_time_ns', '?')}ns{culp})"
+            detail = f" (first: {loc}{d0.get('path', '?')} @{d0.get('first_time_ns', '?')}ns{culp})"
         fail_steps.append(
             f"Fix uninitialized register / X-propagation divergence{detail}; inspect {workdir / 'chaos' / 'tbf_chaos.json'}"
         )
@@ -269,8 +396,12 @@ def _build_actionable_steps(
     if adeq_st.get("status") == "fail":
         score = adeq_st.get("mutation_score_pct")
         surv = adeq_st.get("survived")
+        survs = adeq_st.get("survivors") or []
+        loc = ""
+        if survs and isinstance(survs[0], dict) and survs[0].get("file") and survs[0].get("line"):
+            loc = f" at {_compact_path(survs[0]['file'])}:{survs[0]['line']}"
         fail_steps.append(
-            f"Strengthen testbench assertions/stimulus: mutation score={score}% survived={surv}; "
+            f"Strengthen testbench assertions/stimulus{loc}: mutation score={score}% survived={surv}; "
             f"inspect {workdir / 'adequacy' / 'campaign.json'}"
         )
     elif adeq_st.get("status") == "error":
@@ -280,8 +411,14 @@ def _build_actionable_steps(
 
     frm_st = stages.get("formal") or {}
     if frm_st.get("status") == "fail":
+        floc = frm_st.get("location")
+        loc = (
+            f" at {floc['display_file']}:{floc['line']}"
+            if isinstance(floc, dict) and floc.get("display_file") and floc.get("line")
+            else ""
+        )
         fail_steps.append(
-            f"Inspect PSL formal counterexample in {workdir / 'formal' / 'tbf_formal.json'} "
+            f"Inspect PSL formal counterexample{loc} in {workdir / 'formal' / 'tbf_formal.json'} "
             f"(try: tbf verify fix {dut_top} --psl)"
         )
     elif frm_st.get("status") == "error":
@@ -303,16 +440,16 @@ def run_signoff(
     dut_top: str | None = None,
     src: list[str] | None = None,
     generics: list[str] | None = None,
-    sims: str = "auto",
+    sims: str | None = None,
     stages: str | None = None,
-    repeat: int = 1,
+    repeat: int | None = None,
     min_score: float | None = None,
-    budget: int = 20,
-    chaos_seeds: int = 4,
-    rdw: bool = False,
-    formal_cycles: int = 15,
-    prove: bool = False,
-    solver: str = "auto",
+    budget: int | None = None,
+    chaos_seeds: int | None = None,
+    rdw: bool | None = None,
+    formal_cycles: int | None = None,
+    prove: bool | None = None,
+    solver: str | None = None,
     related_clocks: list[str] | None = None,
     sdc: str | None = None,
     waive: list[str] | None = None,
@@ -324,14 +461,15 @@ def run_signoff(
     stop_time: str | None = None,
     timeout_s: float | None = None,
     legacy: bool = False,
-    fail_fast: bool = False,
-    require_multi_sim: bool = False,
-    strict_stages: bool = False,
+    fail_fast: bool | None = None,
+    require_multi_sim: bool | None = None,
+    strict_stages: bool | None = None,
+    affected_since: str | None = None,
     workdir: str | Path | None = None,
     start_cwd: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Run composite verification sign-off sequentially and return ``(exit_code, payload)``."""
-    from tbf.workspace import entity_in_file
+    from tbf.workspace import entity_in_file, load_workspace_config, resolve_dag
     from tbf.xsim_gate import gate as xsim_gate
     from tbf_cosim.sims import get_sim
 
@@ -356,12 +494,78 @@ def run_signoff(
     else:
         tb_ent = tb_clean
 
+    ws_cfg = load_workspace_config(start_cwd or (p_tb.parent if tb_is_file else None))
+    bc = ws_cfg.bench_config(tb_ent)
+    ws_so = ws_cfg.signoff
+    bc_so = bc.signoff if bc is not None else None
+
+    def _pick(explicit: Any, *fallbacks: Any, default: Any = None) -> Any:
+        if explicit is not None:
+            return explicit
+        for fb in fallbacks:
+            if fb is not None:
+                return fb
+        return default
+
+    sims = str(_pick(sims, bc_so.sims if bc_so else None, ws_so.sims if ws_so else None, default="auto"))
+    stages = _pick(stages, bc_so.stages if bc_so else None, ws_so.stages if ws_so else None)
+    repeat = int(_pick(repeat, bc_so.repeat if bc_so else None, ws_so.repeat if ws_so else None, default=1))
+    min_score = _pick(min_score, bc_so.min_score if bc_so else None, ws_so.min_score if ws_so else None)
+    budget = int(_pick(budget, bc_so.budget if bc_so else None, ws_so.budget if ws_so else None, default=20))
+    chaos_seeds = int(_pick(chaos_seeds, bc_so.chaos_seeds if bc_so else None, ws_so.chaos_seeds if ws_so else None, default=4))
+    rdw = bool(_pick(rdw, bc_so.rdw if bc_so else None, ws_so.rdw if ws_so else None, default=False))
+    formal_cycles = int(_pick(formal_cycles, bc_so.formal_cycles if bc_so else None, ws_so.formal_cycles if ws_so else None, default=15))
+    prove = bool(_pick(prove, bc_so.prove if bc_so else None, ws_so.prove if ws_so else None, default=False))
+    solver = str(_pick(solver, bc_so.solver if bc_so else None, ws_so.solver if ws_so else None, default="auto"))
+    related_clocks = (
+        list(related_clocks)
+        if related_clocks
+        else (list(bc_so.related_clocks) if (bc_so and bc_so.related_clocks) else (list(ws_so.related_clocks) if ws_so else []))
+    ) or None
+    waive = (
+        list(waive)
+        if waive
+        else (list(bc_so.waive) if (bc_so and bc_so.waive) else (list(ws_so.waive) if ws_so else []))
+    ) or None
+    stop_time = _pick(stop_time, bc_so.stop_time if bc_so else None, bc.stop_time if bc else None, ws_so.stop_time if ws_so else None, ws_cfg.stop_time)
+    timeout_s = _pick(timeout_s, bc_so.timeout_s if bc_so else None, bc.timeout_s if bc else None, ws_so.timeout_s if ws_so else None, ws_cfg.timeout_s)
+    fail_fast = bool(_pick(fail_fast, bc_so.fail_fast if bc_so else None, ws_so.fail_fast if ws_so else None, default=False))
+    require_multi_sim = bool(_pick(require_multi_sim, bc_so.require_multi_sim if bc_so else None, ws_so.require_multi_sim if ws_so else None, default=False))
+    strict_stages = bool(_pick(strict_stages, bc_so.strict_stages if bc_so else None, ws_so.strict_stages if ws_so else None, default=False))
+
+    gmap: dict[str, str] = {}
+    if bc and bc.generics:
+        gmap.update(bc.generics)
+    for item in generics or []:
+        if "=" in item:
+            gk, gv = item.split("=", 1)
+            gmap[gk] = gv
+    eff_generics: list[str] = [f"{k}={v}" for k, v in gmap.items()]
+    for item in generics or []:
+        if "=" not in item:
+            eff_generics.append(item)
+    generics = eff_generics or None
+
+    dut_arg: str | None = None
+    if dut and str(dut).strip():
+        dut_arg = str(_resolve_in_cwd(dut))
+    elif bc and bc.dut:
+        p_bd = Path(bc.dut)
+        dut_arg = str((p_bd if p_bd.is_absolute() else (ws_cfg.root / p_bd)).resolve())
+    dut_resolved = dut_arg if (dut_arg and Path(dut_arg).is_file()) else None
+
+    sdc_resolved: str | None = None
+    if sdc and str(sdc).strip():
+        sdc_resolved = str(_resolve_in_cwd(sdc))
+    else:
+        raw_cfg_sdc = _pick(None, bc_so.sdc if bc_so else None, ws_so.sdc if ws_so else None)
+        if raw_cfg_sdc:
+            p_sdc = Path(raw_cfg_sdc)
+            sdc_resolved = str((p_sdc if p_sdc.is_absolute() else (ws_cfg.root / p_sdc)).resolve())
+
     helper_srcs: list[str] = []
     tb_srcs: list[str] = []
     seen_srcs: set[str] = set()
-    dut_arg = str(_resolve_in_cwd(dut)) if (dut and str(dut).strip()) else None
-    dut_resolved = dut_arg if (dut_arg and Path(dut_arg).is_file()) else None
-    sdc_resolved = str(_resolve_in_cwd(sdc)) if (sdc and str(sdc).strip()) else None
 
     def _is_tb_file(path_str: str) -> bool:
         p = Path(path_str)
@@ -373,31 +577,47 @@ def run_signoff(
                 return True
         return False
 
-    for s in src or []:
-        if not s:
-            continue
-        rp = str(_resolve_in_cwd(s))
-        if rp in seen_srcs:
-            continue
-        seen_srcs.add(rp)
-        if _is_tb_file(rp):
-            tb_srcs.append(rp)
+    def _add_source(path_str: str) -> None:
+        if path_str in seen_srcs:
+            return
+        seen_srcs.add(path_str)
+        if _is_tb_file(path_str):
+            tb_srcs.append(path_str)
         else:
-            helper_srcs.append(rp)
+            helper_srcs.append(path_str)
 
-    if dut_resolved and dut_resolved not in seen_srcs:
-        seen_srcs.add(dut_resolved)
-        helper_srcs.append(dut_resolved)
+    dag_lib_files: set[Path] = set()
+    if src:
+        for s in src:
+            if s:
+                _add_source(str(_resolve_in_cwd(s)))
+    elif not tb_is_file or ws_cfg.config_path is not None:
+        dag = resolve_dag(tb_ent, start_cwd=cwd, cfg=ws_cfg)
+        for ds in dag.work_sources:
+            _add_source(str(Path(ds).resolve()))
+        dag_lib_files.update(Path(lp).resolve() for _lib, lp in dag.lib_sources)
+
+    if dut_resolved:
+        _add_source(dut_resolved)
     if tb_is_file:
-        rp_tb = str(p_tb)
-        if rp_tb not in seen_srcs:
-            seen_srcs.add(rp_tb)
-            tb_srcs.append(rp_tb)
+        _add_source(str(p_tb))
 
     all_srcs: list[str] = [*helper_srcs, *tb_srcs]
 
+    inferred_dut_ent: str | None = None
+    if not dut_arg and not dut_top and not (bc and bc.dut_top) and len(all_srcs) > 1:
+        inf_file, inf_ent = _infer_dut_from_tb(p_tb if tb_is_file else None, all_srcs, tb_ent)
+        if inf_file:
+            dut_arg = inf_file
+            dut_resolved = inf_file
+            inferred_dut_ent = inf_ent
+
     if dut_top and str(dut_top).strip():
         resolved_dut_top = str(dut_top).strip()
+    elif bc and bc.dut_top:
+        resolved_dut_top = bc.dut_top
+    elif inferred_dut_ent:
+        resolved_dut_top = inferred_dut_ent
     elif dut_arg:
         p_dut = Path(dut_arg)
         resolved_dut_top = (entity_in_file(p_dut) if p_dut.is_file() else None) or p_dut.stem
@@ -409,6 +629,30 @@ def run_signoff(
     else:
         wd = (repo_root() / "build" / "tbf-signoff" / tb_ent).resolve()
     wd.mkdir(parents=True, exist_ok=True)
+
+    if affected_since and all_srcs:
+        changed_paths = _changed_abs_paths(ws_cfg.root, affected_since)
+        if changed_paths is not None:
+            closure = {Path(s).resolve() for s in all_srcs} | dag_lib_files
+            if not (closure & changed_paths):
+                return 0, {
+                    "schema_version": 1,
+                    "tb": tb_ent,
+                    "dut": dut_resolved or dut_arg,
+                    "dut_top": resolved_dut_top,
+                    "verdict": "SKIP",
+                    "returncode": 0,
+                    "reason": f"unaffected since {affected_since}",
+                    "sims": [],
+                    "wall_ms": int((time.perf_counter() - t_start) * 1000),
+                    "counts": {"passed": 0, "failed": 0, "errored": 0, "skipped": 0, "executed": 0},
+                    "stages": {},
+                    "compile_diagnostics": None,
+                    "triage": None,
+                    "actionable_next_steps": [],
+                    "workdir": str(wd),
+                    "artifact": None,
+                }
 
     wanted_stages, explicit_stages_set, stage_err = _parse_stages(stages)
     if stage_err:
@@ -626,6 +870,20 @@ def run_signoff(
             if top_compile_diag is None and isinstance(payload.get("compile_diagnostics"), dict):
                 top_compile_diag = payload["compile_diagnostics"]
             fl = payload.get("forkline") if isinstance(payload.get("forkline"), dict) else {}
+            cdc_findings: list[Any] = []
+            for item in (payload.get("findings") or [])[:5]:
+                if isinstance(item, dict):
+                    fc = dict(item)
+                    if fc.get("file") and fc.get("line") and not fc.get("snippet"):
+                        rf = _resolve_loc_file(fc["file"], all_srcs, cwd)
+                        if rf:
+                            fc["file"] = rf
+                            snip = read_source_line(rf, fc["line"])
+                            if snip:
+                                fc["snippet"] = snip
+                    cdc_findings.append(fc)
+                else:
+                    cdc_findings.append(item)
             stage_results["cdc"] = {
                 "status": "pass" if rc == 0 else ("fail" if rc == 1 else "error"),
                 "rc": rc,
@@ -634,7 +892,7 @@ def run_signoff(
                 "findings_total": payload.get("findings_total", fl.get("findings_total", 0)),
                 "crossings_total": payload.get("crossings_total", fl.get("crossings_total", 0)),
                 "waived": payload.get("waived", fl.get("waived", 0)),
-                "findings": list((payload.get("findings") or [])[:5]),
+                "findings": cdc_findings,
                 "error": payload.get("error") or (err.strip() if rc == 2 else None),
             }
 
@@ -672,13 +930,39 @@ def run_signoff(
             payload = parse_json_output(out) or {}
             if top_compile_diag is None and isinstance(payload.get("compile_diagnostics"), dict):
                 top_compile_diag = payload["compile_diagnostics"]
+            chaos_divs: list[Any] = []
+            for item in (payload.get("divergences") or [])[:5]:
+                if isinstance(item, dict):
+                    dc = dict(item)
+                    if not (dc.get("file") and dc.get("line")):
+                        cands = [str(c) for c in (dc.get("culprits") or []) if c]
+                        if dc.get("path") and str(dc["path"]) != "?":
+                            cands.append(str(dc["path"]))
+                        for cand in cands:
+                            loc = locate_signal(cand, all_srcs, base_cwd=cwd)
+                            if loc:
+                                dc["file"] = loc["file"]
+                                dc["line"] = loc["line"]
+                                if loc.get("snippet") and not dc.get("snippet"):
+                                    dc["snippet"] = loc["snippet"]
+                                break
+                    elif not dc.get("snippet"):
+                        rf = _resolve_loc_file(dc.get("file"), all_srcs, cwd)
+                        if rf:
+                            dc["file"] = rf
+                            snip = read_source_line(rf, dc.get("line"))
+                            if snip:
+                                dc["snippet"] = snip
+                    chaos_divs.append(dc)
+                else:
+                    chaos_divs.append(item)
             stage_results["chaos"] = {
                 "status": "pass" if rc == 0 else ("fail" if rc == 1 else "error"),
                 "rc": rc,
                 "wall_ms": chwall,
                 "divergences_count": payload.get("divergences_count", 0),
                 "rdw_collisions": payload.get("rdw_collisions", 0),
-                "divergences": list((payload.get("divergences") or [])[:5]),
+                "divergences": chaos_divs,
                 "error": payload.get("error") or (err.strip() if rc == 2 else None),
             }
 
@@ -807,6 +1091,34 @@ def run_signoff(
                 equivalent_proved = 0
                 mutation_score_pct = None
 
+            raw_survs = payload.get("survivors")
+            if not isinstance(raw_survs, list):
+                cand_rows = payload.get("results") if isinstance(payload.get("results"), list) else payload.get("mutants")
+                if isinstance(cand_rows, list):
+                    raw_survs = [
+                        m
+                        for m in cand_rows
+                        if isinstance(m, dict)
+                        and str(m.get("status") or "").lower() in ("survived", "survived_distinguishable")
+                    ]
+            top_survivors: list[dict[str, Any]] = []
+            for srow in (raw_survs or [])[:3]:
+                if not isinstance(srow, dict):
+                    continue
+                sc = dict(srow)
+                sfile = _resolve_loc_file(sc.get("file"), all_srcs, cwd, fallback=dut_resolved or dut_arg)
+                if sfile:
+                    sc["file"] = sfile
+                sline = sc.get("line")
+                if not sc.get("snippet"):
+                    snip = read_source_line(sfile, sline) if (sfile and sline) else None
+                    orig = str(sc.get("orig") or sc.get("original_line") or sc.get("original") or "").strip()
+                    if not snip and sline and orig:
+                        snip = f"{sline} | {orig}"[:120]
+                    if snip:
+                        sc["snippet"] = snip
+                top_survivors.append(sc)
+
             stage_results["adequacy"] = {
                 "status": "pass" if rc == 0 else ("fail" if rc == 1 else "error"),
                 "rc": rc,
@@ -818,6 +1130,7 @@ def run_signoff(
                 "equivalent_proved": equivalent_proved,
                 "mutation_score_pct": mutation_score_pct,
                 "min_score": min_score,
+                "survivors": top_survivors,
                 "error": payload.get("error") or (err.strip() if rc == 2 else None),
             }
 
@@ -883,6 +1196,35 @@ def run_signoff(
                     payload = parse_json_output(out) or {}
                     if top_compile_diag is None and isinstance(payload.get("compile_diagnostics"), dict):
                         top_compile_diag = payload["compile_diagnostics"]
+                    fl_frm = payload.get("forkline") if isinstance(payload.get("forkline"), dict) else {}
+                    fprop_raw = payload.get("failing_property") or fl_frm.get("failing_property")
+                    frm_loc = dict(payload["location"]) if isinstance(payload.get("location"), dict) else None
+                    if rc == 1 and not frm_loc:
+                        psl_hits = locate_psl_assertions(psl_targets, top=resolved_dut_top, base_cwd=cwd)
+                        if not psl_hits and all_srcs != psl_targets:
+                            psl_hits = locate_psl_assertions(all_srcs, top=resolved_dut_top, base_cwd=cwd)
+                        if psl_hits:
+                            fprop = str(fprop_raw or "").strip().lower()
+                            matched = (
+                                next(
+                                    (
+                                        h
+                                        for h in psl_hits
+                                        if fprop and (fprop in h["property"].lower() or h["property"].lower() in fprop)
+                                    ),
+                                    None,
+                                )
+                                if fprop
+                                else None
+                            )
+                            frm_loc = matched or psl_hits[0]
+                    if isinstance(frm_loc, dict) and frm_loc.get("file") and frm_loc.get("line"):
+                        if not frm_loc.get("display_file"):
+                            frm_loc["display_file"] = _compact_path(frm_loc["file"], cwd)
+                        if not frm_loc.get("snippet"):
+                            snip = read_source_line(frm_loc["file"], frm_loc["line"])
+                            if snip:
+                                frm_loc["snippet"] = snip
                     stage_results["formal"] = {
                         "status": "pass" if rc == 0 else ("fail" if rc == 1 else "error"),
                         "rc": rc,
@@ -890,9 +1232,9 @@ def run_signoff(
                         "top": resolved_dut_top,
                         "solver": payload.get("solver") or sname,
                         "solver_status": payload.get("solver_status"),
-                        "psl_props": (payload.get("forkline") or {}).get("psl_props", 0)
-                        if isinstance(payload.get("forkline"), dict)
-                        else payload.get("psl_props", 0),
+                        "psl_props": fl_frm.get("psl_props", 0) if fl_frm else payload.get("psl_props", 0),
+                        "failing_property": fprop_raw,
+                        "location": frm_loc,
                         "error": payload.get("error") or (err.strip() if rc == 2 else None),
                     }
 
@@ -1001,6 +1343,11 @@ def run_signoff(
 
 
 def _format_llm_signoff(doc: dict[str, Any]) -> list[str]:
+    if doc.get("verdict") == "SKIP":
+        reason = doc.get("reason") or "skipped"
+        hdr = f"SIGNOFF SKIP {doc.get('tb', '?')} reason={reason} wall_ms={doc.get('wall_ms', 0)}"[:200]
+        return [hdr, f"artifact: {doc['artifact']}"] if doc.get("artifact") else [hdr]
+
     counts = doc.get("counts") or {}
     header = (
         f"SIGNOFF {doc['verdict']} {doc['tb']} passed={counts.get('passed', 0)}/{counts.get('executed', 0)} "
@@ -1030,20 +1377,38 @@ def _format_llm_signoff(doc: dict[str, Any]) -> list[str]:
                 ddesc = ""
                 if divs and isinstance(divs[0], dict):
                     d0 = divs[0]
+                    loc = f"{_compact_path(d0.get('file'))}:{d0['line']} " if (d0.get("file") and d0.get("line")) else ""
                     culps = d0.get("culprits") or []
                     culp = f" culprit={culps[0]}" if culps else ""
-                    ddesc = f" ({d0.get('path', '?')} @{d0.get('first_time_ns', '?')}ns{culp})"
+                    ddesc = f" ({loc}{d0.get('path', '?')} @{d0.get('first_time_ns', '?')}ns{culp})"
                 body.append(
                     f"FAIL chaos: divergences={sdata.get('divergences_count', 0)} rdw={sdata.get('rdw_collisions', 0)}{ddesc}"[:200]
                 )
             elif sname == "adequacy":
+                survs = sdata.get("survivors") or []
+                sdesc = ""
+                if survs and isinstance(survs[0], dict):
+                    s0 = survs[0]
+                    if s0.get("file") and s0.get("line"):
+                        op_s = (
+                            f" [{s0.get('op') or s0.get('operator')}]"
+                            if (s0.get("op") or s0.get("operator"))
+                            else ""
+                        )
+                        sdesc = f" ({_compact_path(s0['file'])}:{s0['line']}{op_s})"
                 body.append(
                     f"FAIL adequacy: score={sdata.get('mutation_score_pct')}% "
-                    f"killed={sdata.get('killed')}/{sdata.get('total_mutants')} survived={sdata.get('survived')}"
+                    f"killed={sdata.get('killed')}/{sdata.get('total_mutants')} survived={sdata.get('survived')}{sdesc}"[:200]
                 )
             elif sname == "formal":
+                floc = sdata.get("location")
+                fdesc = ""
+                if isinstance(floc, dict) and floc.get("line"):
+                    disp = floc.get("display_file") or _compact_path(floc.get("file"))
+                    if disp:
+                        fdesc = f" ({disp}:{floc['line']})"
                 body.append(
-                    f"FAIL formal: status={sdata.get('solver_status')} props={sdata.get('psl_props', 0)}"
+                    f"FAIL formal: status={sdata.get('solver_status')} props={sdata.get('psl_props', 0)}{fdesc}"[:200]
                 )
             elif sname == "xsim":
                 body.append(f"FAIL xsim: mismatch across {sdata.get('sims_compared', 2)} simulators")
@@ -1069,6 +1434,7 @@ def _format_llm_signoff(doc: dict[str, Any]) -> list[str]:
     ):
         body.append(f"error: {' '.join(str(doc['error']).split())[:180]}")
 
+    emitted_src = False
     cd = doc.get("compile_diagnostics")
     if isinstance(cd, dict) and cd.get("diagnostics"):
         diags = [d for d in cd["diagnostics"] if isinstance(d, dict) and not d.get("is_cascade")] or cd["diagnostics"]
@@ -1088,6 +1454,32 @@ def _format_llm_signoff(doc: dict[str, Any]) -> list[str]:
                 tno = str(d0.get("line") or "")
                 picked = next((str(s) for s in snip if tno and str(s).lstrip().startswith(f"{tno} |")), str(snip[0]))
                 body.append(f"src: {' '.join(picked.split())[:120]}")
+                emitted_src = True
+
+    if not emitted_src:
+        for prio in ("cdc", "chaos", "formal", "adequacy"):
+            st_data = stages.get(prio)
+            if not isinstance(st_data, dict) or st_data.get("status") != "fail":
+                continue
+            snip_txt: str | None = None
+            if prio == "formal":
+                floc = st_data.get("location")
+                if isinstance(floc, dict):
+                    snip_txt = str(floc["snippet"]) if floc.get("snippet") else read_source_line(floc.get("file"), floc.get("line"))
+            else:
+                lkey = {"cdc": "findings", "chaos": "divergences", "adequacy": "survivors"}[prio]
+                for item in st_data.get(lkey) or []:
+                    if isinstance(item, dict):
+                        if item.get("snippet"):
+                            snip_txt = str(item["snippet"])
+                            break
+                        if item.get("file") and item.get("line"):
+                            snip_txt = read_source_line(item["file"], item["line"])
+                            if snip_txt:
+                                break
+            if snip_txt:
+                body.append(f"src: {' '.join(str(snip_txt).split())[:120]}")
+                break
 
     tri = doc.get("triage")
     if isinstance(tri, dict):
@@ -1111,54 +1503,370 @@ def _format_llm_signoff(doc: dict[str, Any]) -> list[str]:
     return [header, *body[:14]]
 
 
+def _format_llm_workspace_signoff(doc: dict[str, Any]) -> list[str]:
+    counts = doc.get("counts") or {}
+    header = (
+        f"SIGNOFF-WORKSPACE {doc.get('verdict', '?')} pattern={doc.get('pattern', '*')} "
+        f"passed={counts.get('passed', 0)}/{doc.get('total', 0)} failed={counts.get('failed', 0)} "
+        f"errored={counts.get('errored', 0)} skipped={counts.get('skipped', 0)} wall_ms={doc.get('wall_ms', 0)}"
+    )
+    body: list[str] = []
+    if doc.get("error"):
+        body.append(f"error: {' '.join(str(doc['error']).split())[:180]}")
+    rows = doc.get("results") or []
+    ok_tbs: list[str] = []
+    skip_tbs: list[str] = []
+    emitted_src = False
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        verdict = str(row.get("verdict") or "?")
+        tb_name = str(row.get("tb") or "?")
+        if verdict == "PASS":
+            ok_tbs.append(tb_name)
+        elif verdict == "SKIP":
+            skip_tbs.append(tb_name)
+        else:
+            detail = row.get("detail") or row.get("error") or f"rc={row.get('rc', 1)}"
+            body.append(f"{verdict} {tb_name}: {' '.join(str(detail).split())[:160]}")
+            if not emitted_src and row.get("src"):
+                body.append(f"src: {' '.join(str(row['src']).split())[:120]}")
+                emitted_src = True
+    if ok_tbs:
+        body.append(f"ok: {', '.join(ok_tbs)}"[:200])
+    if skip_tbs:
+        body.append(f"skip: {', '.join(skip_tbs)}"[:200])
+    if doc.get("artifact"):
+        footer = f"artifact: {doc['artifact']}"
+        return [header, *body[:13], footer]
+    return [header, *body[:14]]
+
+
+def run_workspace_signoff(
+    pattern: str = "*",
+    *,
+    dut: str | None = None,
+    dut_top: str | None = None,
+    src: list[str] | None = None,
+    generics: list[str] | None = None,
+    sims: str | None = None,
+    stages: str | None = None,
+    repeat: int | None = None,
+    min_score: float | None = None,
+    budget: int | None = None,
+    chaos_seeds: int | None = None,
+    rdw: bool | None = None,
+    formal_cycles: int | None = None,
+    prove: bool | None = None,
+    solver: str | None = None,
+    related_clocks: list[str] | None = None,
+    sdc: str | None = None,
+    waive: list[str] | None = None,
+    fuzz_budget: str = "3s",
+    fuzz_iters: int | None = None,
+    oracle: str | None = None,
+    clock: str | None = None,
+    reset: str | None = None,
+    stop_time: str | None = None,
+    timeout_s: float | None = None,
+    legacy: bool = False,
+    fail_fast: bool | None = None,
+    require_multi_sim: bool | None = None,
+    strict_stages: bool | None = None,
+    affected_since: str | None = None,
+    tags: list[str] | None = None,
+    include_skipped: bool = False,
+    workdir: str | Path | None = None,
+    start_cwd: Path | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Discover and sequentially sign off matching workspace testbenches."""
+    from tbf.workspace import discover_benches, load_workspace_config
+
+    t_start = time.perf_counter()
+    cwd = Path(start_cwd).resolve() if start_cwd else repo_root()
+    ws_cfg = load_workspace_config(start_cwd or cwd)
+    pat = (pattern or "*").strip() or "*"
+    benches = discover_benches(pat, start_cwd=cwd, cfg=ws_cfg)
+
+    req_tags = {t.strip().lower() for item in (tags or []) for t in str(item).split(",") if t.strip()}
+    if req_tags:
+        benches = [
+            (tb_name, tb_path)
+            for tb_name, tb_path in benches
+            if (bc := ws_cfg.bench_config(tb_name)) is not None and (req_tags & {t.lower() for t in bc.tags})
+        ]
+
+    if workdir is not None:
+        p_wd = Path(workdir)
+        ws_base = (p_wd if p_wd.is_absolute() else (cwd / p_wd)).resolve()
+    else:
+        base_root = ws_cfg.root if ws_cfg.config_path is not None else repo_root()
+        ws_base = (base_root / "build" / "tbf-signoff" / "workspace").resolve()
+    ws_base.mkdir(parents=True, exist_ok=True)
+    artifact_path = ws_base / "tbf_signoff_workspace.json"
+
+    if not benches:
+        tag_note = f" with tags {sorted(req_tags)}" if req_tags else ""
+        err_msg = f"no testbenches matched {pat!r}{tag_note}"
+        if "*" not in pat and "?" not in pat:
+            from ..ux import suggest_testbenches
+
+            sugg = suggest_testbenches(pat, start_cwd=cwd)
+            if sugg:
+                err_msg += f" (did you mean: {', '.join(sugg)}?)"
+        err_doc: dict[str, Any] = {
+            "schema_version": 1,
+            "pattern": pat,
+            "verdict": "ERROR",
+            "returncode": 2,
+            "error": err_msg,
+            "total": 0,
+            "wall_ms": int((time.perf_counter() - t_start) * 1000),
+            "counts": {"passed": 0, "failed": 0, "errored": 0, "skipped": 0, "executed": 0},
+            "results": [],
+            "workdir": str(ws_base),
+            "artifact": str(artifact_path),
+        }
+        artifact_path.write_text(json.dumps(err_doc, indent=2) + "\n", encoding="utf-8")
+        return 2, err_doc
+
+    rows: list[dict[str, Any]] = []
+    for tb_name, _tb_path in benches:
+        bc = ws_cfg.bench_config(tb_name)
+        if bc is not None and bc.skip and not include_skipped:
+            rows.append(
+                {
+                    "tb": tb_name,
+                    "verdict": "SKIP",
+                    "rc": 0,
+                    "wall_ms": 0,
+                    "reason": "skipped by .tbf.yaml",
+                    "workdir": None,
+                    "artifact": None,
+                }
+            )
+            continue
+
+        b_rc, b_doc = run_signoff(
+            tb_name,
+            dut=dut,
+            dut_top=dut_top,
+            src=src,
+            generics=generics,
+            sims=sims,
+            stages=stages,
+            repeat=repeat,
+            min_score=min_score,
+            budget=budget,
+            chaos_seeds=chaos_seeds,
+            rdw=rdw,
+            formal_cycles=formal_cycles,
+            prove=prove,
+            solver=solver,
+            related_clocks=related_clocks,
+            sdc=sdc,
+            waive=waive,
+            fuzz_budget=fuzz_budget,
+            fuzz_iters=fuzz_iters,
+            oracle=oracle,
+            clock=clock,
+            reset=reset,
+            stop_time=stop_time,
+            timeout_s=timeout_s,
+            legacy=legacy,
+            fail_fast=fail_fast,
+            require_multi_sim=require_multi_sim,
+            strict_stages=strict_stages,
+            affected_since=affected_since,
+            workdir=ws_base / tb_name,
+            start_cwd=cwd,
+        )
+        verdict_b = str(
+            b_doc.get("verdict")
+            or ("PASS" if b_rc == 0 else ("FAIL" if b_rc == 1 else "ERROR"))
+        )
+        detail_line: str | None = None
+        src_line: str | None = None
+        if verdict_b not in ("PASS", "SKIP"):
+            llm_lines = _format_llm_signoff(b_doc)
+            for ln in llm_lines[1:]:
+                if ln.startswith(("FAIL ", "ERR  ", "compile:", "error:")) and detail_line is None:
+                    detail_line = ln
+                elif ln.startswith("src:") and src_line is None:
+                    src_line = ln.split("src:", 1)[1].strip()
+        row: dict[str, Any] = {
+            "tb": tb_name,
+            "verdict": verdict_b,
+            "rc": b_rc,
+            "wall_ms": b_doc.get("wall_ms", 0),
+            "dut_top": b_doc.get("dut_top"),
+            "counts": b_doc.get("counts"),
+            "reason": b_doc.get("reason"),
+            "error": b_doc.get("error"),
+            "workdir": b_doc.get("workdir"),
+            "artifact": b_doc.get("artifact"),
+        }
+        if detail_line:
+            row["detail"] = detail_line
+        if src_line:
+            row["src"] = src_line
+        rows.append(row)
+
+    passed = sum(1 for r in rows if r["verdict"] == "PASS")
+    failed = sum(1 for r in rows if r["verdict"] == "FAIL")
+    errored = sum(1 for r in rows if r["verdict"] not in ("PASS", "FAIL", "SKIP"))
+    skipped = sum(1 for r in rows if r["verdict"] == "SKIP")
+    executed = passed + failed + errored
+
+    if errored > 0:
+        agg_verdict = "ERROR"
+        exit_rc = 2
+    elif failed > 0:
+        agg_verdict = "FAIL"
+        exit_rc = 1
+    else:
+        agg_verdict = "PASS"
+        exit_rc = 0
+
+    wall_total_ms = int((time.perf_counter() - t_start) * 1000)
+    ws_doc: dict[str, Any] = {
+        "schema_version": 1,
+        "pattern": pat,
+        "verdict": agg_verdict,
+        "returncode": exit_rc,
+        "total": len(rows),
+        "wall_ms": wall_total_ms,
+        "counts": {
+            "passed": passed,
+            "failed": failed,
+            "errored": errored,
+            "skipped": skipped,
+            "executed": executed,
+        },
+        "results": rows,
+        "workdir": str(ws_base),
+        "artifact": str(artifact_path),
+    }
+    artifact_path.write_text(json.dumps(ws_doc, indent=2) + "\n", encoding="utf-8")
+    return exit_rc, ws_doc
+
+
 def cmd_signoff(args: argparse.Namespace) -> int:
     """CLI handler for ``tbf verify signoff``."""
     fmt = (getattr(args, "format", None) or "human").lower()
     tb = str(getattr(args, "tb", None) or "").strip()
-    if not tb:
-        err_msg = "missing testbench entity or path"
+    discover = bool(getattr(args, "discover", False))
+    affected_since = getattr(args, "affected_since", None)
+    tags = list(getattr(args, "tags", None) or getattr(args, "tag", None) or [])
+    include_skipped = bool(getattr(args, "include_skipped", False))
+    is_ws = discover or ("*" in tb) or ("?" in tb) or (not tb and bool(affected_since or tags))
+
+    if not tb and not is_ws:
+        err_msg = "missing testbench entity or file (pass <tb> or --discover)"
         if fmt == "json":
             emit_format("json", [], {"verdict": "ERROR", "returncode": 2, "tb": "", "error": err_msg, "stages": {}})
         elif fmt == "llm":
-            emit_format("llm", ["SIGNOFF ERROR - passed=0/0 failed=0 skipped=0 wall_ms=0", f"error: {err_msg}"], {"verdict": "ERROR", "tb": "", "error": err_msg})
+            emit_format(
+                "llm",
+                ["SIGNOFF ERROR - passed=0/0 failed=0 skipped=0 wall_ms=0", f"error: {err_msg}"],
+                {"verdict": "ERROR", "tb": "", "error": err_msg},
+            )
         else:
             print(f"tbf: signoff: {err_msg}", file=sys.stderr)
         return 2
+
     workdir = getattr(args, "workdir", None) or getattr(args, "out", None)
+    common_kwargs: dict[str, Any] = {
+        "dut": getattr(args, "dut", None),
+        "dut_top": getattr(args, "dut_top", None),
+        "src": list(getattr(args, "src", None) or []) or None,
+        "generics": list(getattr(args, "generic", None) or []) or None,
+        "sims": getattr(args, "sims", None),
+        "stages": getattr(args, "stages", None),
+        "repeat": getattr(args, "repeat", None),
+        "min_score": getattr(args, "min_score", None),
+        "budget": getattr(args, "budget", None),
+        "chaos_seeds": getattr(args, "chaos_seeds", None),
+        "rdw": getattr(args, "rdw", None),
+        "formal_cycles": getattr(args, "formal_cycles", None),
+        "prove": getattr(args, "prove", None),
+        "solver": getattr(args, "solver", None),
+        "related_clocks": list(getattr(args, "related_clocks", None) or []) or None,
+        "sdc": getattr(args, "sdc", None),
+        "waive": list(getattr(args, "waive", None) or []) or None,
+        "fuzz_budget": getattr(args, "fuzz_budget", None) or "3s",
+        "fuzz_iters": getattr(args, "fuzz_iters", None),
+        "oracle": getattr(args, "oracle", None),
+        "clock": getattr(args, "clock", None),
+        "reset": getattr(args, "reset", None),
+        "stop_time": getattr(args, "stop_time", None),
+        "timeout_s": getattr(args, "timeout_s", None),
+        "legacy": bool(getattr(args, "legacy", False)),
+        "fail_fast": getattr(args, "fail_fast", None),
+        "require_multi_sim": getattr(args, "require_multi_sim", None),
+        "strict_stages": getattr(args, "strict_stages", None),
+        "affected_since": affected_since,
+        "workdir": workdir,
+        "start_cwd": getattr(args, "_start_cwd", None),
+    }
+
+    if is_ws:
+        try:
+            rc, doc = run_workspace_signoff(
+                tb or "*",
+                tags=tags or None,
+                include_skipped=include_skipped,
+                **common_kwargs,
+            )
+        except (ValueError, subprocess.TimeoutExpired, OSError) as exc:
+            if fmt == "json":
+                emit_format(
+                    "json",
+                    [],
+                    {"verdict": "ERROR", "returncode": 2, "pattern": tb or "*", "error": str(exc), "results": []},
+                )
+            elif fmt == "llm":
+                emit_format(
+                    "llm",
+                    [
+                        f"SIGNOFF-WORKSPACE ERROR pattern={tb or '*'} passed=0/0 failed=0 errored=0 skipped=0 wall_ms=0",
+                        f"error: {exc}",
+                    ],
+                    {"verdict": "ERROR", "pattern": tb or "*", "error": str(exc)},
+                )
+            else:
+                print(f"tbf: signoff-workspace: {exc}", file=sys.stderr)
+            return 2
+
+        if fmt == "json":
+            emit_format("json", [], doc)
+            return rc
+        if fmt == "llm":
+            emit_format("llm", _format_llm_workspace_signoff(doc), doc)
+            return rc
+
+        counts = doc.get("counts") or {}
+        lines = [
+            f"tbf: signoff-workspace {doc['verdict']} pattern={doc.get('pattern', '*')} "
+            f"passed={counts.get('passed', 0)}/{doc.get('total', 0)} "
+            f"failed={counts.get('failed', 0)} errored={counts.get('errored', 0)} "
+            f"skipped={counts.get('skipped', 0)} wall_ms={doc.get('wall_ms', 0)}"
+        ]
+        if doc.get("error"):
+            lines.append(f"  error: {doc['error']}")
+        for row in doc.get("results") or []:
+            extra = row.get("detail") or row.get("reason") or row.get("error") or ""
+            extra_s = f" {extra}" if extra else ""
+            lines.append(f"  {row.get('verdict', '?'):<5} {row.get('tb', '?')} wall_ms={row.get('wall_ms', 0)}{extra_s}")
+        for cmd_s in _workspace_signoff_try_next(doc):
+            lines.append(f"  try next: {cmd_s}")
+        if doc.get("artifact"):
+            lines.append(f"  artifact: {doc['artifact']}")
+        emit_format("human", lines, doc)
+        return rc
+
     try:
-        rc, doc = run_signoff(
-            tb,
-            dut=getattr(args, "dut", None),
-            dut_top=getattr(args, "dut_top", None),
-            src=list(getattr(args, "src", None) or []) or None,
-            generics=list(getattr(args, "generic", None) or []) or None,
-            sims=getattr(args, "sims", None) or "auto",
-            stages=getattr(args, "stages", None),
-            repeat=getattr(args, "repeat", 1),
-            min_score=getattr(args, "min_score", None),
-            budget=getattr(args, "budget", 20),
-            chaos_seeds=getattr(args, "chaos_seeds", 4),
-            rdw=bool(getattr(args, "rdw", False)),
-            formal_cycles=getattr(args, "formal_cycles", 15),
-            prove=bool(getattr(args, "prove", False)),
-            solver=getattr(args, "solver", None) or "auto",
-            related_clocks=list(getattr(args, "related_clocks", None) or []) or None,
-            sdc=getattr(args, "sdc", None),
-            waive=list(getattr(args, "waive", None) or []) or None,
-            fuzz_budget=getattr(args, "fuzz_budget", None) or "3s",
-            fuzz_iters=getattr(args, "fuzz_iters", None),
-            oracle=getattr(args, "oracle", None),
-            clock=getattr(args, "clock", None),
-            reset=getattr(args, "reset", None),
-            stop_time=getattr(args, "stop_time", None),
-            timeout_s=getattr(args, "timeout_s", None),
-            legacy=bool(getattr(args, "legacy", False)),
-            fail_fast=bool(getattr(args, "fail_fast", False)),
-            require_multi_sim=bool(getattr(args, "require_multi_sim", False)),
-            strict_stages=bool(getattr(args, "strict_stages", False)),
-            workdir=workdir,
-            start_cwd=getattr(args, "_start_cwd", None),
-        )
+        rc, doc = run_signoff(tb, **common_kwargs)
     except (ValueError, subprocess.TimeoutExpired, OSError) as exc:
         if fmt == "json":
             emit_format("json", [], {"verdict": "ERROR", "returncode": 2, "tb": tb, "error": str(exc), "stages": {}})
@@ -1185,6 +1893,8 @@ def cmd_signoff(args: argparse.Namespace) -> int:
         f"passed={counts.get('passed', 0)}/{counts.get('executed', 0)} "
         f"failed={counts.get('failed', 0)} skipped={counts.get('skipped', 0)} wall_ms={doc.get('wall_ms', 0)}"
     ]
+    if doc.get("reason"):
+        lines.append(f"  reason: {doc['reason']}")
     if doc.get("error"):
         lines.append(f"  error: {doc['error']}")
     for sname, sdata in (doc.get("stages") or {}).items():
@@ -1205,7 +1915,83 @@ def cmd_signoff(args: argparse.Namespace) -> int:
         lines.append(f"  {sname:<9} {st:<7} {' '.join(extra_bits)}")
     for step in doc.get("actionable_next_steps") or []:
         lines.append(f"  next: {step}")
+    for cmd_s in _signoff_try_next(doc):
+        lines.append(f"  try next: {cmd_s}")
     if doc.get("artifact"):
         lines.append(f"  artifact: {doc['artifact']}")
     emit_format("human", lines, doc)
     return rc
+
+
+def _quote_cmd_arg(arg: str) -> str:
+    txt = str(arg or "").strip()
+    if any(ch.isspace() for ch in txt) and not (txt.startswith('"') and txt.endswith('"')):
+        return f'"{txt}"'
+    return txt
+
+
+def _signoff_try_next(doc: dict[str, Any]) -> list[str]:
+    if str(doc.get("verdict") or "") in ("PASS", "SKIP"):
+        return []
+    tb = str(doc.get("tb") or "").strip()
+    if not tb:
+        return []
+    dut_target = _quote_cmd_arg(str(doc.get("dut") or doc.get("dut_top") or tb).strip())
+    has_fl = bool(os.environ.get("FORKLINE", "").strip() or shutil.which("forkline"))
+    stages = doc.get("stages") if isinstance(doc.get("stages"), dict) else {}
+    cmds: list[str] = []
+
+    if isinstance(doc.get("compile_diagnostics"), dict) or (stages.get("run") or {}).get("status") == "error":
+        cmds.append(f"tbf env sources {tb}")
+    if (stages.get("run") or {}).get("status") == "fail":
+        cmds.append(f"tbf run {tb} {'--sim forkline ' if has_fl else ''}--triage".strip())
+        if has_fl:
+            cmds.append(f"tbf verify fix {tb}")
+    xsim_st = stages.get("xsim") or {}
+    if xsim_st.get("status") in ("fail", "error"):
+        sdirs = xsim_st.get("summary_dirs") or []
+        if isinstance(sdirs, list) and sdirs:
+            cmds.append(f"tbf verify xsim {' '.join(_quote_cmd_arg(str(x)) for x in sdirs)}")
+        else:
+            cmds.append(f"tbf verify diff {tb}")
+    if (stages.get("cdc") or {}).get("status") in ("fail", "error"):
+        cmds.append(f"tbf verify cdc {tb}")
+    if (stages.get("chaos") or {}).get("status") in ("fail", "error"):
+        cmds.append(f"tbf verify chaos {tb} --rdw")
+    if (stages.get("adequacy") or {}).get("status") in ("fail", "error"):
+        cmds.append(f"tbf verify fault {tb} --mutate")
+    if (stages.get("formal") or {}).get("status") in ("fail", "error"):
+        cmds.append(f"tbf verify formal {dut_target} --psl --prove")
+    if (stages.get("fuzz") or {}).get("status") in ("fail", "error"):
+        cmds.append(f"tbf verify fuzz {tb} --sim forkline" if has_fl else f"tbf verify fuzz {tb}")
+
+    dedup: list[str] = []
+    for c in cmds:
+        if c not in dedup:
+            dedup.append(c)
+    return dedup[:3]
+
+
+def _workspace_signoff_try_next(doc: dict[str, Any]) -> list[str]:
+    if str(doc.get("verdict") or "") in ("PASS", "SKIP"):
+        return []
+    rows = [
+        r
+        for r in (doc.get("results") or [])
+        if isinstance(r, dict) and str(r.get("verdict") or "") not in ("PASS", "SKIP")
+    ]
+    if not rows:
+        return []
+    first_tb = str(rows[0].get("tb") or "").strip()
+    has_fl = bool(os.environ.get("FORKLINE", "").strip() or shutil.which("forkline"))
+    cmds: list[str] = []
+    if first_tb:
+        cmds.append(f"tbf signoff {first_tb}")
+        cmds.append(f"tbf run {first_tb} {'--sim forkline ' if has_fl else ''}--triage".strip())
+    if len(rows) > 1:
+        cmds.append("tbf signoff --discover --fail-fast")
+    dedup: list[str] = []
+    for c in cmds:
+        if c not in dedup:
+            dedup.append(c)
+    return dedup[:3]

@@ -121,6 +121,13 @@ from .commands import (
     open_wave_gui,
     wave_path_for,
 )
+from .ux import (
+    TbfArgumentParser,
+    cmd_env_completion,
+    cmd_internal_complete,
+    format_group_guide,
+    format_project_guide,
+)
 
 _MEMO_TRACER = None
 _PROBE_PARSER = threading.local()
@@ -1556,6 +1563,15 @@ def _prepare_run(args: argparse.Namespace) -> tuple[Sim, list[str], dict[str, st
             sim.wave_on_error = woe_env
     if missing:
         print("missing testbench source: " + ", ".join(missing), file=sys.stderr)
+        if not args.src:
+            from .ux import suggest_testbenches
+
+            sugg = suggest_testbenches(str(args.tb or ""), start_cwd=getattr(args, "_start_cwd", None))
+            if sugg:
+                print(
+                    f"tbf: did you mean: {', '.join(sugg)}? (run 'tbf run --list' to see available benches)",
+                    file=sys.stderr,
+                )
         wall_ms = int((time.perf_counter() - started) * 1000)
         _publish(args, sim, None, wall_ms, "off", "FAIL", "missing testbench source")
         raise SystemExit(2)
@@ -3394,6 +3410,44 @@ def _add_formal_args(parser: argparse.ArgumentParser) -> None:
     _add_format(parser)
 
 
+def _add_signoff_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("tb", nargs="?", default=None, help="testbench entity name, path, or glob (with --discover)")
+    parser.add_argument("--tb", dest="tb_flag", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--dut", default=None, help="DUT VHDL source for adequacy/formal stages (default: inferred or .tbf.yaml)")
+    parser.add_argument("--dut-top", dest="dut_top", default=None, help="DUT entity name (default: inferred from --dut, tb, or .tbf.yaml)")
+    parser.add_argument("--src", action="append", default=[], help="VHDL source file (repeatable; optional with .tbf.yaml auto-DAG)")
+    parser.add_argument("-g", "--generic", action="append", default=[], help="generic override NAME=VALUE (repeatable)")
+    parser.add_argument("--sims", default=None, help="comma-separated simulators for run/xsim, or 'auto' (default: .tbf.yaml or auto)")
+    parser.add_argument("--stages", default=None, help="comma-separated stages, 'default', or 'all' (default: .tbf.yaml or default)")
+    parser.add_argument("--repeat", type=int, default=None, help="repeat count per sim for flake check (default: .tbf.yaml or 1)")
+    parser.add_argument("--min-score", dest="min_score", type=float, default=None, help="minimum mutation score %% for adequacy")
+    parser.add_argument("--budget", type=int, default=None, help="max mutants for adequacy campaign (default: .tbf.yaml or 20, 0 = all)")
+    parser.add_argument("--chaos-seeds", dest="chaos_seeds", type=int, default=None, help="chaos seed count (default: .tbf.yaml or 4)")
+    parser.add_argument("--rdw", action="store_true", default=None, help="enable BRAM read-during-write collision check in chaos")
+    parser.add_argument("--formal-cycles", dest="formal_cycles", type=int, default=None, help="BMC/k-induction depth for PSL formal (default: .tbf.yaml or 15)")
+    parser.add_argument("--prove", action="store_true", default=None, help="use unbounded k-induction in formal stage")
+    parser.add_argument("--solver", choices=("auto", "z3", "bitwuzla", "cvc5"), default=None, help="SMT solver for formal/adequacy (default: .tbf.yaml or auto)")
+    parser.add_argument("--related-clocks", dest="related_clocks", action="append", default=[], help="comma-separated related clock group for CDC")
+    parser.add_argument("--sdc", default=None, help="SDC constraints file for CDC stage")
+    parser.add_argument("--waive", action="append", default=[], help="CDC waiver rule (repeatable)")
+    parser.add_argument("--fuzz-budget", dest="fuzz_budget", default="3s", help="fuzz duration budget when fuzz stage is included")
+    parser.add_argument("--fuzz-iters", dest="fuzz_iters", type=int, default=None, help="max fuzz iterations")
+    parser.add_argument("--oracle", choices=("nvc", "ghdl"), default=None, help="oracle simulator for fuzz counterexamples")
+    parser.add_argument("--clock", default=None, help="primary clock port for formal/fuzz")
+    parser.add_argument("--reset", default=None, help="primary reset port for fuzz")
+    parser.add_argument("--stop-time", dest="stop_time", default=None, help="simulation stop-time ceiling (e.g. 10us)")
+    parser.add_argument("--timeout", dest="timeout_s", type=float, default=None, help="wall-clock timeout per stage in seconds")
+    parser.add_argument("--legacy", action="store_true", help="force legacy Tier-0 mode for run stage")
+    parser.add_argument("--fail-fast", dest="fail_fast", action="store_true", default=None, help="skip downstream stages if run fails")
+    parser.add_argument("--require-multi-sim", dest="require_multi_sim", action="store_true", default=None, help="error if fewer than 2 sims available")
+    parser.add_argument("--strict-stages", dest="strict_stages", action="store_true", default=None, help="error if any selected stage is skipped for missing tools")
+    parser.add_argument("--discover", action="store_true", help="discover and sign off workspace testbenches matching <tb> or *")
+    parser.add_argument("--affected-since", dest="affected_since", default=None, metavar="REF", help="skip benches whose VHDL closure is unchanged since git REF")
+    parser.add_argument("--tag", dest="tags", action="append", default=[], metavar="TAG", help="workspace sign-off: filter benches by TAG in .tbf.yaml (repeatable)")
+    parser.add_argument("--include-skipped", dest="include_skipped", action="store_true", help="workspace sign-off: include benches marked skip: true in .tbf.yaml")
+    parser.add_argument("--workdir", default=None, help="signoff report directory")
+    add_out_args(parser, help="signoff report directory (alias for --workdir)")
+    _add_format(parser)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3412,11 +3466,11 @@ def build_parser() -> argparse.ArgumentParser:
     from .whatif import cmd_whatif
     from .bisect_dd import cmd_bisect
 
-    parser = argparse.ArgumentParser(prog="tbf")
+    parser = TbfArgumentParser(prog="tbf")
     from . import __version__ as _tbf_version
 
     parser.add_argument("--version", action="version", version=f"tbf {_tbf_version}")
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub = parser.add_subparsers(dest="cmd", required=True, metavar="<command>", parser_class=TbfArgumentParser)
 
     run = sub.add_parser("run", help="compile and run a tbf testbench")
     add_run_args(run, candidates=True)
@@ -3615,7 +3669,7 @@ def build_parser() -> argparse.ArgumentParser:
     daemon.set_defaults(func=_cmd_daemon)
 
     gen = sub.add_parser("gen", help="generate a testbench, shadow harness, rig, register package, or PSL")
-    gsub = gen.add_subparsers(dest="gen_cmd", required=True)
+    gsub = gen.add_subparsers(dest="gen_cmd", required=True, metavar="<subcommand>", parser_class=TbfArgumentParser)
     g_tb = gsub.add_parser("tb", help="scaffold a self-checking testbench for a DUT entity")
     g_tb.add_argument("dut", help="path to the DUT VHDL source")
     g_tb.add_argument("--entity", default=None, help="entity name when the file has several")
@@ -3727,7 +3781,7 @@ def build_parser() -> argparse.ArgumentParser:
     g_signals.set_defaults(func=_cmd_gen_signals)
 
     verify = sub.add_parser("verify", help="search, shrink, inject faults, or run formal checks")
-    vsub = verify.add_subparsers(dest="verify_cmd", required=True)
+    vsub = verify.add_subparsers(dest="verify_cmd", required=True, metavar="<subcommand>", parser_class=TbfArgumentParser)
 
     v_fuzz = vsub.add_parser("fuzz", help="coverage-guided mutation of a rig script, or native Forkline RTL fuzzing")
     add_run_args(v_fuzz, candidates=True)
@@ -3998,40 +4052,8 @@ def build_parser() -> argparse.ArgumentParser:
         "signoff",
         help="composite sequential sign-off: run (+triage) -> xsim -> cdc -> chaos -> adequacy -> formal -> [fuzz]",
     )
-    v_signoff.add_argument("tb", nargs="?", default=None, help="testbench entity name or path")
-    v_signoff.add_argument("--tb", dest="tb_flag", default=None, help=argparse.SUPPRESS)
-    v_signoff.add_argument("--dut", default=None, help="DUT VHDL source for adequacy/formal stages")
-    v_signoff.add_argument("--dut-top", dest="dut_top", default=None, help="DUT entity name (default: inferred from --dut or tb)")
-    v_signoff.add_argument("--src", action="append", default=[], help="VHDL source file (repeatable)")
-    v_signoff.add_argument("-g", "--generic", action="append", default=[], help="generic override NAME=VALUE (repeatable)")
-    v_signoff.add_argument("--sims", default="auto", help="comma-separated simulators for run/xsim, or 'auto' (default)")
-    v_signoff.add_argument("--stages", default=None, help="comma-separated stages, 'default', or 'all'")
-    v_signoff.add_argument("--repeat", type=int, default=1, help="repeat count per sim for flake check (default: 1)")
-    v_signoff.add_argument("--min-score", dest="min_score", type=float, default=None, help="minimum mutation score %% for adequacy")
-    v_signoff.add_argument("--budget", type=int, default=20, help="max mutants for adequacy campaign (default: 20, 0 = all)")
-    v_signoff.add_argument("--chaos-seeds", dest="chaos_seeds", type=int, default=4, help="chaos seed count (default: 4)")
-    v_signoff.add_argument("--rdw", action="store_true", help="enable BRAM read-during-write collision check in chaos")
-    v_signoff.add_argument("--formal-cycles", dest="formal_cycles", type=int, default=15, help="BMC/k-induction depth for PSL formal (default: 15)")
-    v_signoff.add_argument("--prove", action="store_true", help="use unbounded k-induction in formal stage")
-    v_signoff.add_argument("--solver", choices=("auto", "z3", "bitwuzla", "cvc5"), default="auto", help="SMT solver for formal/adequacy")
-    v_signoff.add_argument("--related-clocks", dest="related_clocks", action="append", default=[], help="comma-separated related clock group for CDC")
-    v_signoff.add_argument("--sdc", default=None, help="SDC constraints file for CDC stage")
-    v_signoff.add_argument("--waive", action="append", default=[], help="CDC waiver rule (repeatable)")
-    v_signoff.add_argument("--fuzz-budget", dest="fuzz_budget", default="3s", help="fuzz duration budget when fuzz stage is included")
-    v_signoff.add_argument("--fuzz-iters", dest="fuzz_iters", type=int, default=None, help="max fuzz iterations")
-    v_signoff.add_argument("--oracle", choices=("nvc", "ghdl"), default=None, help="oracle simulator for fuzz counterexamples")
-    v_signoff.add_argument("--clock", default=None, help="primary clock port for formal/fuzz")
-    v_signoff.add_argument("--reset", default=None, help="primary reset port for fuzz")
-    v_signoff.add_argument("--stop-time", dest="stop_time", default=None, help="simulation stop-time ceiling (e.g. 10us)")
-    v_signoff.add_argument("--timeout", dest="timeout_s", type=float, default=None, help="wall-clock timeout per stage in seconds")
-    v_signoff.add_argument("--legacy", action="store_true", help="force legacy Tier-0 mode for run stage")
-    v_signoff.add_argument("--fail-fast", dest="fail_fast", action="store_true", help="skip downstream stages if run fails")
-    v_signoff.add_argument("--require-multi-sim", dest="require_multi_sim", action="store_true", help="error if fewer than 2 sims available")
-    v_signoff.add_argument("--strict-stages", dest="strict_stages", action="store_true", help="error if any selected stage is skipped for missing tools")
-    v_signoff.add_argument("--workdir", default=None, help="signoff report directory")
-    add_out_args(v_signoff, help="signoff report directory (alias for --workdir)")
-    _add_format(v_signoff)
-    v_signoff.set_defaults(func=_need_tb(cmd_signoff))
+    _add_signoff_args(v_signoff)
+    v_signoff.set_defaults(func=cmd_signoff)
 
     v_probe = vsub.add_parser(
         "probe",
@@ -4203,7 +4225,7 @@ def build_parser() -> argparse.ArgumentParser:
     v_close.set_defaults(func=_need_tb(cmd_close))
 
     configs = sub.add_parser("configs", help="generic profiles, sweeps, and grouped runs")
-    configs_sub = configs.add_subparsers(dest="configs_cmd", required=True)
+    configs_sub = configs.add_subparsers(dest="configs_cmd", required=True, metavar="<subcommand>", parser_class=TbfArgumentParser)
     show = configs_sub.add_parser("show", help="print generics for one profile")
     show.add_argument("profile_yaml")
     show.add_argument("profile")
@@ -4228,7 +4250,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_cfg.set_defaults(func=_cmd_configs_run)
 
     cosim = sub.add_parser("cosim", help="co-simulation helpers (serve is the tbf entry; run stays on tbf_cosim)")
-    cosim_sub = cosim.add_subparsers(dest="cosim_cmd", required=True)
+    cosim_sub = cosim.add_subparsers(dest="cosim_cmd", required=True, metavar="<subcommand>", parser_class=TbfArgumentParser)
     serve = cosim_sub.add_parser("serve", help="answer co-sim calls until BYE or idle")
     serve.add_argument("--workdir", default=".")
     serve.add_argument("--mode", default="auto")
@@ -4238,7 +4260,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve.set_defaults(func=_cmd_cosim_serve)
 
     env = sub.add_parser("env", help="inspect simulators, the elab cache, sources, or the host")
-    env_sub = env.add_subparsers(dest="env_cmd", required=True)
+    env_sub = env.add_subparsers(dest="env_cmd", required=True, metavar="<subcommand>", parser_class=TbfArgumentParser)
     env_sims = env_sub.add_parser("sims", help="list simulators")
     _add_format(env_sims)
     env_sims.set_defaults(func=_cmd_sims)
@@ -4258,6 +4280,23 @@ def build_parser() -> argparse.ArgumentParser:
     env_doctor = env_sub.add_parser("doctor", help="report simulators and whether fork NVC exposes tbf_abi_v1")
     _add_format(env_doctor)
     env_doctor.set_defaults(func=_cmd_env_doctor)
+    env_completion = env_sub.add_parser(
+        "completion",
+        help="print or install shell tab-completion (bash/zsh/fish/powershell)",
+    )
+    env_completion.add_argument(
+        "shell",
+        nargs="?",
+        choices=("bash", "zsh", "fish", "powershell"),
+        default=None,
+        help="target shell (default: auto-detected from $SHELL)",
+    )
+    env_completion.add_argument(
+        "--install",
+        action="store_true",
+        help="install completion hook into your shell profile/completions dir",
+    )
+    env_completion.set_defaults(func=cmd_env_completion)
 
     # Backward-compatible aliases (one release cycle). They accept the old flags.
     sims = sub.add_parser("sims", help="deprecated: use `tbf env sims`")
@@ -4336,6 +4375,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_formal_args(formal)
     formal.set_defaults(func=cmd_formal)
 
+    signoff = sub.add_parser("signoff", help="alias of `tbf verify signoff`")
+    _add_signoff_args(signoff)
+    signoff.set_defaults(func=cmd_signoff)
+
     mutate = sub.add_parser("mutate", help="deprecated: use `tbf verify fault --mutate`")
     add_run_args(mutate)
     mutate.add_argument("--signal", default="q")
@@ -4348,14 +4391,28 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     global _MEMO_TRACER
-    raw = argv if argv is not None else sys.argv[1:]
+    raw = list(argv) if argv is not None else list(sys.argv[1:])
+    start_cwd = Path.cwd()
+    if raw[:1] == ["_complete"]:
+        return cmd_internal_complete(raw[1:], start_cwd=start_cwd)
+    if not raw:
+        from .human_fmt import should_use_color
+        from .ux import safe_console_text
+
+        print(safe_console_text(format_project_guide(start_cwd=start_cwd, color=should_use_color())))
+        return 0
+    if len(raw) == 1 and raw[0] in ("verify", "gen", "env", "configs", "cosim"):
+        from .human_fmt import should_use_color
+        from .ux import safe_console_text
+
+        print(safe_console_text(format_group_guide(raw[0], start_cwd=start_cwd, color=should_use_color())))
+        return 0
     if ("--memo" in raw or os.environ.get("TBF_MEMO") == "1") and "--no-memo" not in raw and raw[:1] == ["run"]:
         from . import memo as _memo
 
         _MEMO_TRACER = _memo.PyTracer([Path(__file__).resolve().parents[1]])
         _MEMO_TRACER.start()
     try:
-        start_cwd = Path.cwd()
         parser = build_parser()
         args = parser.parse_args(argv)
         if getattr(args, "watch", False) or getattr(args, "watch_once", False):
@@ -4385,7 +4442,7 @@ def main(argv: list[str] | None = None) -> int:
             args.format = "card"
         if hasattr(args, "sim"):
             args._sim_explicit = args.sim
-        if getattr(args, "verify_cmd", None) in ("formal", "signoff") or getattr(args, "cmd", None) == "formal":
+        if getattr(args, "verify_cmd", None) in ("formal", "signoff") or getattr(args, "cmd", None) in ("formal", "signoff"):
             pass
         elif getattr(args, "verify_cmd", None) in (
             "cdc",

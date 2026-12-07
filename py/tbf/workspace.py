@@ -26,6 +26,7 @@ from . import memo as _memo
 
 __all__ = [
     "BenchConfig",
+    "SignoffConfig",
     "UnitFile",
     "WorkspaceConfig",
     "discover_benches",
@@ -64,6 +65,28 @@ _ENV_INTERP_RE = re.compile(r"\$\{env:([A-Za-z_][A-Za-z0-9_]*)(?::([^}]*))?\}")
 
 
 @dataclass
+class SignoffConfig:
+    sims: str | None = None
+    stages: str | None = None
+    repeat: int | None = None
+    min_score: float | None = None
+    budget: int | None = None
+    chaos_seeds: int | None = None
+    rdw: bool | None = None
+    formal_cycles: int | None = None
+    prove: bool | None = None
+    solver: str | None = None
+    related_clocks: list[str] = field(default_factory=list)
+    sdc: str | None = None
+    waive: list[str] = field(default_factory=list)
+    stop_time: str | None = None
+    timeout_s: float | None = None
+    fail_fast: bool | None = None
+    require_multi_sim: bool | None = None
+    strict_stages: bool | None = None
+
+
+@dataclass
 class BenchConfig:
     generics: dict[str, str] = field(default_factory=dict)
     mkdir: list[str] = field(default_factory=list)
@@ -76,6 +99,9 @@ class BenchConfig:
     stop_time: str | None = None
     skip: bool = False
     tags: list[str] = field(default_factory=list)
+    dut: str | None = None
+    dut_top: str | None = None
+    signoff: SignoffConfig | None = None
 
 
 @dataclass
@@ -92,6 +118,7 @@ class WorkspaceConfig:
     timeout_s: float | None = None
     osvvm_dir: str | None = None
     benches: dict[str, BenchConfig] = field(default_factory=dict)
+    signoff: SignoffConfig | None = None
 
     def bench_config(self, tb: str) -> BenchConfig | None:
         key = str(tb or "").strip().lower()
@@ -156,6 +183,54 @@ def _as_opt_float(raw: object) -> float | None:
         return float(raw)
     except (TypeError, ValueError):
         return None
+
+
+def _as_opt_int(raw: object) -> int | None:
+    if raw is None or isinstance(raw, bool) or raw == "":
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_signoff_config(raw: object) -> SignoffConfig | None:
+    if not isinstance(raw, dict):
+        return None
+    raw_sims = raw.get("sims")
+    if isinstance(raw_sims, list):
+        sims = ",".join(str(x).strip().lower() for x in raw_sims if x is not None and str(x).strip()) or None
+    elif raw_sims:
+        sims = str(raw_sims).strip().lower()
+    else:
+        sims = None
+    raw_stages = raw.get("stages")
+    if isinstance(raw_stages, list):
+        stages = ",".join(str(x).strip().lower() for x in raw_stages if x is not None and str(x).strip()) or None
+    elif raw_stages:
+        stages = str(raw_stages).strip().lower()
+    else:
+        stages = None
+    return SignoffConfig(
+        sims=sims,
+        stages=stages,
+        repeat=_as_opt_int(raw.get("repeat")),
+        min_score=_as_opt_float(raw.get("min_score")),
+        budget=_as_opt_int(raw.get("budget")),
+        chaos_seeds=_as_opt_int(raw.get("chaos_seeds")),
+        rdw=_as_opt_bool(raw.get("rdw")),
+        formal_cycles=_as_opt_int(raw.get("formal_cycles")),
+        prove=_as_opt_bool(raw.get("prove")),
+        solver=str(raw["solver"]).strip().lower() if raw.get("solver") else None,
+        related_clocks=_as_str_list(raw.get("related_clocks")),
+        sdc=str(raw["sdc"]).strip() if raw.get("sdc") else None,
+        waive=_as_str_list(raw.get("waive")),
+        stop_time=str(raw["stop_time"]).strip() if raw.get("stop_time") else None,
+        timeout_s=_as_opt_float(raw.get("timeout_s") if raw.get("timeout_s") is not None else raw.get("timeout")),
+        fail_fast=_as_opt_bool(raw.get("fail_fast")),
+        require_multi_sim=_as_opt_bool(raw.get("require_multi_sim")),
+        strict_stages=_as_opt_bool(raw.get("strict_stages")),
+    )
 
 
 def _matches_glob(rel_posix: str, pattern: str, *, full_posix: str = "") -> bool:
@@ -267,6 +342,7 @@ def load_workspace_file(cfg_path: Path, *, root: Path | None = None) -> Workspac
     timeout_s = _as_opt_float(raw.get("timeout_s") if raw.get("timeout_s") is not None else raw.get("timeout"))
     raw_osvvm = raw.get("osvvm_dir") if raw.get("osvvm_dir") is not None else raw.get("osvvm")
     osvvm_dir = str(raw_osvvm).strip() if raw_osvvm else None
+    ws_signoff = _parse_signoff_config(raw.get("signoff"))
 
     benches: dict[str, BenchConfig] = {}
     raw_benches = raw.get("benches")
@@ -297,6 +373,9 @@ def load_workspace_file(cfg_path: Path, *, root: Path | None = None) -> Workspac
                 stop_time=str(bdata["stop_time"]).strip() if bdata.get("stop_time") else None,
                 skip=bool(_as_opt_bool(bdata.get("skip")) or False),
                 tags=_as_str_list(bdata.get("tags")),
+                dut=str(bdata["dut"]).strip() if bdata.get("dut") else None,
+                dut_top=str(bdata["dut_top"]).strip() if bdata.get("dut_top") else None,
+                signoff=_parse_signoff_config(bdata.get("signoff")),
             )
 
     return WorkspaceConfig(
@@ -312,6 +391,7 @@ def load_workspace_file(cfg_path: Path, *, root: Path | None = None) -> Workspac
         timeout_s=timeout_s,
         osvvm_dir=osvvm_dir,
         benches=benches,
+        signoff=ws_signoff,
     )
 
 

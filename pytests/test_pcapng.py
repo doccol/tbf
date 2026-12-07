@@ -60,6 +60,7 @@ def test_export_without_log_is_none_or_empty(tmp_path: Path):
 def test_tshark_parses_export(tmp_path: Path):
     tshark = shutil.which("tshark")
     if not tshark:
+        # User-space installs may live under ~/.local/bin or ~/bin.
         for cand in (
             Path.home() / "bin" / "tshark",
             Path.home() / ".local" / "bin" / "tshark",
